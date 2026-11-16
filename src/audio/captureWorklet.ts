@@ -1,11 +1,10 @@
-// 采集侧 AudioWorklet 的唯一实现。
+// 设置页「本地测试 / 自听 / 底噪校准」使用的 AudioWorklet。
 //
-// 真实语音链路（useVoice）与设置页的「本地测试 / 自听」都从这里取，
-// 保证「你听到的」= 「别人听到的」。之前测试走的是另一条裸链路，导致
-// 关掉降噪后听到的底噪与实际发送完全不是一回事。
+// 真实语音链路的麦克风由 Rust 侧的 veRTC 采集服务独占，前端不再采集；
+// 这里只在用户主动点「本地测试」时临时读一次麦克风（后端同时暂停采集），
+// 用于确认设备有信号、增益合适。
 //
-// DSP 顺序（与 Rust 侧 MicDsp 一致）：
-//   80 Hz 一阶高通 → 电平测量 → 噪声门（软衰减）→ 软限幅
+// DSP 顺序：80 Hz 一阶高通 → 电平测量 →（可选）噪声门 → 软限幅
 export const CAPTURE_WORKLET_SOURCE = `
 class RaySpeakCapture extends AudioWorkletProcessor {
   constructor(options) {

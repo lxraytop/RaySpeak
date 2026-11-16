@@ -123,7 +123,6 @@ export interface NativeAudioClientConfig {
 
 export interface AudioConfig {
   micEnabled: boolean
-  captureBackend: 'volc' | 'webview'
   inputDevice: string | null
   inputVolume: number
   inputMuted: boolean
@@ -134,9 +133,7 @@ export interface AudioConfig {
   bitrate: number
   frameSize: number
   stereo: boolean
-  noiseSuppressor: 'off' | 'gate' | 'chromium'
   highPass: boolean
-  gateDepth: number
   ansMode: number
 }
 
@@ -155,8 +152,8 @@ export interface AudioStats {
   micGate: boolean
   micFrames: number
   micOverruns: number
-  backend: 'volc' | 'webview' | ''
   ansMode: number
+  error: string | null
 }
 
 export interface AudioDeviceDto {
@@ -173,8 +170,6 @@ export interface VolcStatusDto {
 }
 
 export interface AudioStatusDto {
-  backend: 'volc' | 'webview' | ''
-  fallback: boolean
   error: string | null
   volc: VolcStatusDto
 }
@@ -326,7 +321,6 @@ export const protocol = {
   audioStatus: () => invoke<AudioStatusDto>('audio_status'),
   audioSetPtt: (active: boolean) => invoke<void>('audio_set_ptt', { active }),
   audioStats: () => invoke<AudioStats>('audio_stats'),
-  audioPushFrame: (data: string) => invoke<void>('audio_push_frame', { data }),
   probeMicDevices: () => invoke<string>('probe_mic_devices'),
   sendVoiceData: (data: string, codec: number) =>
     invoke<void>('send_voice_data', { data, codec }),

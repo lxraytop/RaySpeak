@@ -16,7 +16,7 @@ RaySpeak 是一个 Windows 桌面 TeamSpeak 3 第三方客户端：
 `ray://` 深链邀请、自定义右键菜单、主题与设置、**加密频道加入（`cpw` 哈希）**、
 成员进出提示音、房间头部在线状态与深浅色快捷键、轮廓化外观预设与高对比模式、
 头像与联系人目录本地持久化、**可切换的音频配置档**、**火山 veRTC AI 降噪采集
-（失败自动回退浏览器采集，门控/编码统一在 Rust）**、麦克风诊断（`--mic-diag` /
+（麦克风只由 Rust 独占，门控/编码/发包统一在 Rust）**、麦克风诊断（`--mic-diag` /
 `--mic-scan` / `--audio-status`）、
 **屏幕共享独立页面（EasyTier 组网 + 原生 WGC 采集 + WebRTC，不经 TeamSpeak 服务器）**。
 
@@ -195,31 +195,31 @@ TeamSpeak 服务器
     早期那套「WASAPI 原生播放（`nativeAudio` / 原生输出设备）」已经删除——
     不要再加回来：它没有播放参考信号，AEC 不收敛，还额外引入设备时钟漂移。
     设置页也不再显示「播放管线」卡片，只保留扬声器音量 / 输出设备 / 测试音。
-18. **音频是「Rust 采集服务 + 前端播放」两段式，只有两级采集**：
-    默认后端是火山 veRTC（`src-tauri/src/audio/capture/volc.rs`），失败自动回退
-    `webview`（前端 `getUserMedia` + AudioWorklet 切 960 样本，经
-    `audio_push_frame` 把 f32/base64 交给 Rust）。**门控、编码、`Client::send_voice`
-    两条链路共用**，不要在 `useVoice.ts` 里重新加编码器或 VAD——那会让两条链路语义分叉。
+18. **音频是「Rust 采集 + 前端播放」两段式，采集只有 veRTC 一条链路**：
+    麦克风由火山 veRTC 内部采集独占（`src-tauri/src/audio/capture/volc.rs`），
+    前端**不做任何采集**。**门控、编码、`Client::send_voice` 都在 Rust**，
+    不要在 `useVoice.ts` 里重新加 getUserMedia/编码器/VAD。
+    浏览器采集（`audio_push_frame` + WebView AudioWorklet）已在 0.4 整体删除；
+    不要再加回来——AI 降噪只作用于 SDK 自己的采集器，外部推帧时 AI 档输出数字静音。
     - `AudioService` 只有一个后台线程，配置走命令通道；`send_voice` 必须在锁外调用。
-    - veRTC 设备 ID 存 `nativeInput`，浏览器 deviceId 存 `inputDevice`，选择时同时绑定；
-      Rust 找不到指定设备时直接报错，绝不悄悄回落系统默认。
-    - AI 降噪只能用于 veRTC **内部采集**（外部推帧时 AI 档输出数字静音），
-      所以 `cpal` 已整体删除；不要再把它加回来。
-    - 设置页的本地测试/校准/检测会先 `onAudioTestHold` 让服务停采集（等 ~260 ms），
-      否则两套采集会抢同一支麦克风，还会撞上「SDK 全局单例」。
+    - 设备 ID 只存 `nativeInput`（veRTC ID）；Rust 找不到指定设备时直接报错，
+      绝不悄悄回落系统默认，错误经 `audio_stats.error` / `audio_status.error` 上报。
+    - 采集失败（SDK/DLL/AppId/设备）时没有兜底：麦克风不可用，设置页诊断卡显示原因。
+    - 设置页的本地测试/校准/检测会用浏览器临时读麦克风，先 `onAudioTestHold`
+      让服务停采集（等 ~260 ms），避免抢设备与「SDK 全局单例」冲突。
     - 火山 SDK 不在仓库里：`npm run volc:fetch` 生成 `resources/volc/` 与
       `volc-sdk/`（都不入库）。运行期用 `LOAD_WITH_ALTERED_SEARCH_PATH` 从
       `resources/volc` 加载 DLL，构建期用 `/DELAYLOAD:VolcEngineRTC.dll`
-      （缺 DLL 时进程仍能启动并回退）。`VolcEngineRTC.dll` 还静态依赖
+      （缺 DLL 时进程仍能启动，但麦克风不可用）。`VolcEngineRTC.dll` 还静态依赖
       `openh264-4.dll`，少一个就会报 `0x8007007E`。
     - AppId 只从 `RAYSPEAK_VOLC_APPID` 或 `resources/volc/appid.txt` 读取，
       不写进代码/文档/日志；`--audio-status` 会分别报告 compiled / dllLoaded / appId。
     - `shim/volc_audio.cc` 里的中文注释必须用 `/utf-8` 编译，否则 MSVC 按 GBK
       解析会吞掉换行，报一堆莫名其妙的语法错误。
-19. **音频配置档（`audioProfiles`）是音频设置的唯一持久化形态**：22 个音频字段
+19. **音频配置档（`audioProfiles`）是音频设置的唯一持久化形态**：16 个音频字段
     会即时写回当前配置档（`App.tsx` 的 `updateSettings` + `captureAudioProfile`），
     切换配置档走 `audioProfilePatch`。新增音频设置项时必须同步加进
-    `AUDIO_PROFILE_KEYS`（例如 `captureBackend` / `ansMode`），否则它不会随配置档保存。
+    `AUDIO_PROFILE_KEYS`（例如 `ansMode`），否则它不会随配置档保存。
 20. **个人简介必须用 `clientedit`**：`clientupdate` 只接受昵称/静音/头像等字段，
     传 `client_description` 不会报错但也完全不生效。正确写法是
     `clientedit clid=<self> client_description=...`（权限

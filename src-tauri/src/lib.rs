@@ -1761,8 +1761,6 @@ fn audio_status(state: State<'_, Arc<Bridge>>) -> audio::AudioStatus {
         .as_ref()
         .map(|service| service.status())
         .unwrap_or(audio::AudioStatus {
-            backend: String::new(),
-            fallback: false,
             error: Some("音频服务未启动".to_string()),
             volc: audio_volc::status(None),
         })
@@ -1785,24 +1783,6 @@ fn audio_stats(state: State<'_, Arc<Bridge>>) -> audio::AudioStats {
         .as_ref()
         .map(|service| service.snapshot())
         .unwrap_or_default()
-}
-
-/// WebView 回退链路的 PCM 注入：前端把 AudioWorklet 的 f32（小端）帧转 base64，
-/// Rust 侧统一做门控、编码与发包，两条链路共用同一套语义。
-#[tauri::command]
-fn audio_push_frame(state: State<'_, Arc<Bridge>>, data: String) -> Result<(), String> {
-    let bytes = BASE64.decode(data).map_err(clean_error)?;
-    if bytes.is_empty() || bytes.len() % 4 != 0 {
-        return Err("音频帧长度非法".to_string());
-    }
-    let pcm = bytes
-        .chunks_exact(4)
-        .map(|chunk| f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]))
-        .collect();
-    if let Some(service) = state.inner().audio.lock().unwrap().clone() {
-        service.push_frame(pcm);
-    }
-    Ok(())
 }
 
 #[tauri::command]
@@ -2004,7 +1984,6 @@ pub fn run() {
             audio_status,
             audio_set_ptt,
             audio_stats,
-            audio_push_frame,
             probe_mic_devices,
             send_voice_data,
             set_audio_state,

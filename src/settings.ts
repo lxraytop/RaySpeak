@@ -6,9 +6,6 @@ import type {
   ThemeMode,
 } from './types'
 
-export type NoiseSuppressor = 'off' | 'gate' | 'chromium'
-export type CaptureBackend = 'volc' | 'webview'
-
 /**
  * 一套完整的音频配置。用户可保存多套并按场景切换（开会 / 游戏 / 音乐 / 外放）。
  * 切换配置只是把这里的字段写回 Settings 的扁平字段，引擎读取的仍是扁平值，
@@ -17,12 +14,9 @@ export type CaptureBackend = 'volc' | 'webview'
 export interface AudioProfile {
   id: string
   name: string
-  /** 采集后端：火山 veRTC（默认）或浏览器 getUserMedia */
-  captureBackend: CaptureBackend
   /** veRTC AI 降噪档位 0..4，3 = AI */
   ansMode: number
-  inputDevice: string
-  // veRTC 的设备 ID；选择设备时同步写这里，运行期不依赖浏览器是否已授权。
+  // veRTC 的设备 ID；选择设备时同步写这里。
   nativeInput: string
   outputDevice: string
   inputVolume: number
@@ -32,11 +26,7 @@ export interface AudioProfile {
   noiseFloorDb: number
   voiceHoldMs: number
   vadThreshold: number
-  echoCancel: boolean
-  noiseSuppressor: NoiseSuppressor
   highPass: boolean
-  gateDepth: number
-  autoGain: boolean
   musicMode: boolean
   bitrate: number
   frameSize: number
@@ -45,9 +35,7 @@ export interface AudioProfile {
 }
 
 export const AUDIO_PROFILE_KEYS: Array<keyof AudioProfile> = [
-  'captureBackend',
   'ansMode',
-  'inputDevice',
   'nativeInput',
   'outputDevice',
   'inputVolume',
@@ -57,11 +45,7 @@ export const AUDIO_PROFILE_KEYS: Array<keyof AudioProfile> = [
   'noiseFloorDb',
   'voiceHoldMs',
   'vadThreshold',
-  'echoCancel',
-  'noiseSuppressor',
   'highPass',
-  'gateDepth',
-  'autoGain',
   'musicMode',
   'bitrate',
   'frameSize',
@@ -142,10 +126,8 @@ export interface Settings {
   showChannelIcons: boolean
   showGroupChips: boolean
   showChannelCounts: boolean
-  inputDevice: string
   nativeInput: string
   outputDevice: string
-  captureBackend: CaptureBackend
   ansMode: number
   inputVolume: number
   outputVolume: number
@@ -154,11 +136,7 @@ export interface Settings {
   noiseFloorDb: number
   voiceHoldMs: number
   vadThreshold: number
-  echoCancel: boolean
-  noiseSuppressor: NoiseSuppressor
   highPass: boolean
-  gateDepth: number
-  autoGain: boolean
   musicMode: boolean
   bitrate: number
   frameSize: number
@@ -267,10 +245,8 @@ export const defaultSettings: Settings = {
   showChannelIcons: true,
   showGroupChips: true,
   showChannelCounts: true,
-  inputDevice: '',
   nativeInput: '',
   outputDevice: '',
-  captureBackend: 'volc',
   ansMode: 3,
   inputVolume: 100,
   outputVolume: 100,
@@ -279,11 +255,7 @@ export const defaultSettings: Settings = {
   noiseFloorDb: -60,
   voiceHoldMs: 300,
   vadThreshold: -45,
-  echoCancel: true,
-  noiseSuppressor: 'chromium',
   highPass: true,
-  gateDepth: 18,
-  autoGain: true,
   musicMode: false,
   bitrate: 64,
   frameSize: 20,
@@ -344,7 +316,6 @@ const LEGACY_DEFAULTS: Partial<Record<keyof Settings, unknown>> = {
   timeout: 15,
   blur: 18,
   backgroundDim: 40,
-  autoGain: false,
 }
 const DEFAULTS_VERSION = '3'
 
@@ -366,89 +337,6 @@ function migrateDefaults(parsed: Partial<Settings>): Partial<Settings> {
 }
 
 /**
- * 语音处理预设：参考 TeamSpeak 3 的 DSP 预设与 Discord 的三开关组合，
- * 预设只写入开关本身，不额外保存状态，用户改任一开关即视为「自定义」。
- */
-export const voiceProcessPresets: Array<{
-  id: 'off' | 'light' | 'standard' | 'music'
-  name: string
-  desc: string
-  patch: Partial<Settings>
-}> = [
-  {
-    id: 'off',
-    name: '关闭',
-    desc: '不做任何处理，延迟最低',
-    patch: { echoCancel: false, noiseSuppressor: 'off', autoGain: false, musicMode: false },
-  },
-  {
-    id: 'light',
-    name: '轻度',
-    desc: '只消回声，保留环境声',
-    patch: { echoCancel: true, noiseSuppressor: 'off', autoGain: false, musicMode: false },
-  },
-  {
-    id: 'standard',
-    name: '标准',
-    desc: '回声消除 + 降噪 + 自动增益',
-    patch: { echoCancel: true, noiseSuppressor: 'chromium', autoGain: true, musicMode: false },
-  },
-  {
-    id: 'music',
-    name: '音乐',
-    desc: '关处理，立体声高码率',
-    patch: {
-      echoCancel: false,
-      noiseSuppressor: 'off',
-      autoGain: false,
-      musicMode: true,
-      bitrate: 96,
-    },
-  },
-]
-
-/**
- * WebView 采集链路的降噪方式元数据。
- * 火山 veRTC 链路使用 SDK 自带的 AINS（见「AI 降噪」卡片），不走这里。
- */
-export const noiseSuppressors: Array<{
-  id: NoiseSuppressor
-  name: string
-  short: string
-  desc: string
-}> = [
-  {
-    id: 'off',
-    name: '关闭',
-    short: '不做降噪',
-    desc: '保留原始环境声，适合外接声卡且环境安静的场景',
-  },
-  {
-    id: 'gate',
-    name: '噪声门',
-    short: '轻量 · 低延迟',
-    desc: '低于阈值的底噪整体压暗，几乎不增加延迟，对键盘、风扇有效',
-  },
-  {
-    id: 'chromium',
-    name: '智能降噪',
-    short: 'WebView 内置 · 通用',
-    desc: 'Chromium 的谱减降噪，日常通话最稳，CPU 占用低',
-  },
-]
-
-export function activeProcessPreset(settings: Settings) {
-  const match = voiceProcessPresets.find(
-    (preset) =>
-      (preset.patch.echoCancel ?? false) === !!settings.echoCancel &&
-      (preset.patch.noiseSuppressor ?? 'off') === settings.noiseSuppressor &&
-      (preset.patch.autoGain ?? false) === !!settings.autoGain &&
-      (preset.patch.musicMode ?? false) === !!settings.musicMode,
-  )
-  return match?.id ?? 'custom'
-}
-
-/**
  * 自动灵敏度：以环境底噪为基准上浮固定余量，并夹在可用区间内。
  * 与 Discord「自动输入灵敏度」、Mumble 的噪声底噪估计思路一致。
  */
@@ -467,7 +355,6 @@ export function effectiveVadThreshold(settings: Settings) {
 export function ensureProfiles(settings: Settings): Settings {
   const migrate = (profile: AudioProfile): AudioProfile => ({
     ...profile,
-    captureBackend: profile.captureBackend === 'webview' ? 'webview' : 'volc',
     ansMode: Number.isFinite(profile.ansMode)
       ? Math.max(0, Math.min(4, Number(profile.ansMode)))
       : 3,
@@ -528,43 +415,19 @@ export function loadSettings(): Settings {
     const parsed = migrateDefaults(JSON.parse(raw) as Partial<Settings>)
     const legacyDevice = (value: unknown) =>
       typeof value === 'string' && value.includes('(') && value.includes(')') ? '' : value
-    // 旧版本用布尔 noiseSuppress；升级时按「关 → off、开 → chromium」映射。
-    const legacySuppress = (parsed as { noiseSuppress?: boolean }).noiseSuppress
-    const legacyNativeMic = (parsed as { nativeMic?: boolean }).nativeMic
-    const suppressor: NoiseSuppressor = noiseSuppressors.some(
-      (item) => item.id === parsed.noiseSuppressor,
-    )
-      ? (parsed.noiseSuppressor as NoiseSuppressor)
-      : legacySuppress === false
-        ? 'off'
-        : parsed.noiseSuppressor === ('speex' as string) ||
-            parsed.noiseSuppressor === ('rnnoise' as string)
-          ? 'gate'
-          : defaultSettings.noiseSuppressor
     const result: Settings = {
       ...defaultSettings,
       ...parsed,
-      captureBackend:
-        parsed.captureBackend === 'webview' || parsed.captureBackend === 'volc'
-          ? parsed.captureBackend
-          : legacyNativeMic === true
-            ? 'volc'
-            : defaultSettings.captureBackend,
       ansMode: Number.isFinite(parsed.ansMode)
         ? Math.max(0, Math.min(4, Number(parsed.ansMode)))
         : defaultSettings.ansMode,
-      inputDevice: (legacyDevice(parsed.inputDevice) as string) ?? defaultSettings.inputDevice,
       nativeInput: typeof parsed.nativeInput === 'string' ? parsed.nativeInput : '',
       outputDevice:
         (legacyDevice(parsed.outputDevice) as string) ?? defaultSettings.outputDevice,
       inputMode:
         parsed.inputMode === 'ptt' || parsed.inputMode === 'open' ? parsed.inputMode : 'vad',
       inputSensitivity: parsed.inputSensitivity === 'manual' ? 'manual' : 'auto',
-      noiseSuppressor: suppressor,
       highPass: parsed.highPass !== false,
-      gateDepth: Number.isFinite(parsed.gateDepth)
-        ? Math.max(0, Math.min(40, Number(parsed.gateDepth)))
-        : defaultSettings.gateDepth,
       noiseFloorDb: Number.isFinite(parsed.noiseFloorDb)
         ? Math.max(-90, Math.min(-20, Number(parsed.noiseFloorDb)))
         : defaultSettings.noiseFloorDb,

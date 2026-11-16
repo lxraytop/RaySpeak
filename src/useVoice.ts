@@ -1,21 +1,9 @@
 import { useEffect, useRef } from 'react'
 import type { Client } from './types'
 import { protocol, type VoiceEvent } from './protocol'
-import { CAPTURE_PROCESSOR, CAPTURE_WORKLET_SOURCE } from './audio/captureWorklet'
 
-// 前端只负责两件事：
-//   1. WebView 回退采集：把 AudioWorklet 的 PCM 原样交给 Rust（门控/编码/发包在后端）；
-//   2. 播放：Opus 解码、抖动缓冲、混音与音量。
-// 火山 veRTC 链路不在这里采集，麦克风由后端独占。
-
-function bytesToBase64(bytes: Uint8Array) {
-  let binary = ''
-  const step = 0x8000
-  for (let offset = 0; offset < bytes.length; offset += step) {
-    binary += String.fromCharCode(...bytes.subarray(offset, offset + step))
-  }
-  return btoa(binary)
-}
+// 播放：Opus 解码、抖动缓冲、混音与音量。麦克风由 Rust 采集服务独占，
+// 这里不再使用 getUserMedia（那是重构前 WebView 采集链路的残留）。
 
 function base64ToBytes(text: string) {
   const raw = atob(text)
@@ -25,25 +13,18 @@ function base64ToBytes(text: string) {
 }
 
 export interface VoiceAudioConfig {
-  inputDevice: string
   outputDevice: string
   outputVolume: number
-  echoCancel: boolean
-  noiseSuppressor: 'off' | 'gate' | 'chromium'
-  autoGain: boolean
   jitterBuffer: number
   latencyMode: 'low' | 'balanced' | 'stable'
 }
 
 interface Options {
   enabled: boolean
-  /** 实际生效的采集后端；webview 时前端才打开麦克风 */
-  backend: 'volc' | 'webview'
   muted: boolean
   deafened: boolean
   clients: Client[]
   audio: VoiceAudioConfig
-  captureKey: string
   onTalking: (clid: number, talking: boolean) => void
   onAudioError?: (message: string) => void
 }
@@ -87,8 +68,6 @@ const OPUS_VOICE_CODEC = 4
 const OPUS_MUSIC_CODEC = 5
 const PACKET_ID_MASK = 0xffff
 const MAX_BUFFERED_PACKETS = 32
-/** 回退链路固定 20 ms 一帧：50 次 IPC/s，后端的缓冲会吸收抖动 */
-const WEBVIEW_FRAME_SAMPLES = 960
 
 function packetIdDiff(a: number, b: number) {
   return (((a - b + 0x8000) & PACKET_ID_MASK) - 0x8000)
@@ -111,11 +90,9 @@ function playbackTarget(audio: VoiceAudioConfig, jitterMs: number) {
 
 export function useVoice({
   enabled,
-  backend,
   deafened,
   clients,
   audio,
-  captureKey,
   onTalking,
   onAudioError,
 }: Options) {
@@ -124,7 +101,6 @@ export function useVoice({
   const deafenedRef = useRef(deafened)
   deafenedRef.current = deafened
   const gainsRef = useRef(new Map<number, GainNode>())
-  const streamRef = useRef<MediaStream | null>(null)
   const contextRef = useRef<AudioContext | null>(null)
   const masterRef = useRef<GainNode | null>(null)
   const receiversRef = useRef(new Map<number, Receiver>())
@@ -164,7 +140,6 @@ export function useVoice({
     let disposed = false
     let decoderTimer: number | undefined
     let context: AudioContext | null = null
-    let captureNode: AudioWorkletNode | null = null
     const config = audioRef.current
 
     let handleDecoded: (receiver: Receiver, audioData: AudioData, ctx: AudioContext) => void
@@ -172,9 +147,6 @@ export function useVoice({
     const teardown = () => {
       disposed = true
       if (decoderTimer) window.clearInterval(decoderTimer)
-      captureNode?.port.close()
-      streamRef.current?.getTracks().forEach((track) => track.stop())
-      streamRef.current = null
       for (const receiver of receiversRef.current.values()) {
         if (receiver.gapTimer) window.clearTimeout(receiver.gapTimer)
         for (const pending of receiver.pending) {
@@ -200,63 +172,6 @@ export function useVoice({
       void protocol.setVoiceEnabled(false).catch(() => {})
     }
 
-    const requestMic = async () => {
-      const base: MediaTrackConstraints = {
-        channelCount: 1,
-        echoCancellation: config.echoCancel,
-        noiseSuppression: config.noiseSuppressor === 'chromium',
-        autoGainControl: config.autoGain,
-      }
-      if (config.inputDevice) {
-        try {
-          return await navigator.mediaDevices.getUserMedia({
-            audio: { ...base, deviceId: { exact: config.inputDevice } },
-            video: false,
-          })
-        } catch {
-          /* fall back to the system default device */
-        }
-      }
-      return navigator.mediaDevices.getUserMedia({ audio: base, video: false })
-    }
-
-    // WebView 回退：只把 PCM 交给后端，降噪/门控/编码全部在 Rust 侧统一处理。
-    const openCapture = async () => {
-      const stream = await requestMic()
-      if (disposed || !context) {
-        stream.getTracks().forEach((track) => track.stop())
-        return
-      }
-      streamRef.current = stream
-      const moduleUrl = URL.createObjectURL(
-        new Blob([CAPTURE_WORKLET_SOURCE], { type: 'application/javascript' }),
-      )
-      await context.audioWorklet.addModule(moduleUrl)
-      URL.revokeObjectURL(moduleUrl)
-      const source = context.createMediaStreamSource(stream)
-      captureNode = new AudioWorkletNode(context, CAPTURE_PROCESSOR, {
-        processorOptions: {
-          frameSize: WEBVIEW_FRAME_SAMPLES,
-          channels: 1,
-          // 处理链在 Rust 侧（高通/噪声门），这里只做采样切片。
-          highPass: false,
-          gateEnabled: false,
-        },
-      })
-      const silentSink = context.createGain()
-      silentSink.gain.value = 0
-      source.connect(captureNode)
-      captureNode.connect(silentSink)
-      silentSink.connect(context.destination)
-      captureNode.port.onmessage = (event: MessageEvent) => {
-        if (disposed) return
-        const payload = event.data as { frame: ArrayBuffer }
-        if (!payload?.frame) return
-        const bytes = new Uint8Array(payload.frame)
-        void protocol.audioPushFrame(bytesToBase64(bytes)).catch(() => {})
-      }
-    }
-
     const start = async () => {
       unsupportedCodecRef.current = false
       try {
@@ -277,13 +192,6 @@ export function useVoice({
       master.connect(context.destination)
       masterRef.current = master
 
-      if (backend === 'webview') {
-        try {
-          await openCapture()
-        } catch {
-          onAudioError?.('无法访问麦克风，请检查设备与系统权限')
-        }
-      }
       void protocol.setVoiceEnabled(true).catch(() => {})
 
       decoderTimer = window.setInterval(() => {
@@ -608,5 +516,5 @@ export function useVoice({
       teardown()
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [enabled, backend, captureKey])
+  }, [enabled])
 }

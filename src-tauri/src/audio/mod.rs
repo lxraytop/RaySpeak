@@ -1,8 +1,7 @@
-//! 语音采集服务：采集 → 处理链 → 门控 → Opus → `Client::send_voice`。
+//! 语音采集服务：veRTC 采集 → 处理链 → 门控 → Opus → `Client::send_voice`。
 //!
 //! 线程模型：一个后台线程独占采集设备与编码器；前端通过命令通道下发配置，
-//! 通过 `push_frame` 注入 WebView 采集的 PCM，通过 `Arc<Mutex<AudioStats>>` 读状态。
-//! 发包在锁外进行（`send_voice` 会拿协议核的锁）。
+//! 通过 `Arc<Mutex<AudioStats>>` 读状态。发包在锁外进行（`send_voice` 会拿协议核的锁）。
 
 pub mod capture;
 pub mod config;
@@ -12,7 +11,6 @@ pub mod process;
 pub mod stats;
 
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::mpsc::{sync_channel, Receiver, SyncSender, TryRecvError};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -22,21 +20,16 @@ use serde_json::json;
 use tauri::{AppHandle, Emitter};
 use tsclient_rs::Client as VoiceClient;
 
-use capture::webview::WebviewInput;
-use capture::{volc::VolcCapture, webview::WebviewCapture, Capture, DeviceInfo, Frame};
+use capture::volc::VolcCapture;
+use capture::{Capture, DeviceInfo};
 pub use config::AudioConfig;
 use encode::Encoder;
 use gate::{GateConfig, GateMode, VoiceGate};
-use process::filters::{HighPass, NoiseGate};
-use process::noop::NoopProcessor;
+use process::filters::HighPass;
 use process::Chain;
 pub use stats::{AudioStats, AudioStatus};
 
 pub use capture::DeviceInfo as AudioDevice;
-
-const BACKEND_UNKNOWN: u8 = 0;
-const BACKEND_VOLC: u8 = 1;
-const BACKEND_WEBVIEW: u8 = 2;
 
 #[cfg(target_os = "windows")]
 #[allow(non_snake_case)]
@@ -56,22 +49,16 @@ enum Command {
 pub struct AudioService {
     tx: SyncSender<Command>,
     stats: Arc<Mutex<AudioStats>>,
-    webview: Arc<WebviewInput>,
-    backend: Arc<AtomicU8>,
     resource_dir: Option<PathBuf>,
 }
 
 impl AudioService {
     pub fn start(app: AppHandle, resource_dir: Option<PathBuf>) -> Self {
         let stats = Arc::new(Mutex::new(AudioStats::default()));
-        let webview = Arc::new(WebviewInput::default());
-        let backend = Arc::new(AtomicU8::new(BACKEND_UNKNOWN));
         let (tx, rx) = sync_channel::<Command>(64);
         let state = EngineState {
             app,
             stats: stats.clone(),
-            webview: webview.clone(),
-            backend: backend.clone(),
             resource_dir: resource_dir.clone(),
             config: AudioConfig::default(),
             client: None,
@@ -79,8 +66,6 @@ impl AudioService {
             chain: Chain::new(),
             gate: VoiceGate::new(GateConfig::default()),
             encoder: None,
-            active_backend: String::new(),
-            fallback: false,
             error: None,
             frames: 0,
             last_stats: Instant::now() - Duration::from_secs(1),
@@ -100,8 +85,6 @@ impl AudioService {
         Self {
             tx,
             stats,
-            webview,
-            backend,
             resource_dir,
         }
     }
@@ -116,13 +99,6 @@ impl AudioService {
 
     pub fn set_client(&self, client: Option<Arc<VoiceClient>>) {
         self.send(Command::Client(client));
-    }
-
-    /// WebView 采集帧注入；只有实际后端为 webview 时才接受。
-    pub fn push_frame(&self, pcm: Vec<f32>) {
-        if self.backend.load(Ordering::Relaxed) == BACKEND_WEBVIEW {
-            self.webview.push(&pcm);
-        }
     }
 
     pub fn snapshot(&self) -> AudioStats {
@@ -145,8 +121,6 @@ impl AudioService {
         match rx.recv_timeout(Duration::from_secs(2)) {
             Ok(status) => status,
             Err(_) => AudioStatus {
-                backend: String::new(),
-                fallback: false,
                 error: Some("音频服务无响应".to_string()),
                 volc: crate::audio_volc::status(self.resource_dir.as_deref()),
             },
@@ -164,76 +138,16 @@ impl AudioService {
     }
 }
 
-enum ActiveCapture {
-    Volc(VolcCapture),
-    Webview(WebviewCapture),
-}
-
-impl Capture for ActiveCapture {
-    fn start(&mut self) -> Result<(), String> {
-        match self {
-            ActiveCapture::Volc(capture) => capture.start(),
-            ActiveCapture::Webview(capture) => capture.start(),
-        }
-    }
-
-    fn stop(&mut self) {
-        match self {
-            ActiveCapture::Volc(capture) => capture.stop(),
-            ActiveCapture::Webview(capture) => capture.stop(),
-        }
-    }
-
-    fn devices(&mut self) -> Result<Vec<DeviceInfo>, String> {
-        match self {
-            ActiveCapture::Volc(capture) => capture.devices(),
-            ActiveCapture::Webview(capture) => capture.devices(),
-        }
-    }
-
-    fn select_device(&mut self, id: &str) -> Result<(), String> {
-        match self {
-            ActiveCapture::Volc(capture) => capture.select_device(id),
-            ActiveCapture::Webview(capture) => capture.select_device(id),
-        }
-    }
-
-    fn set_gain(&mut self, gain: f32) {
-        match self {
-            ActiveCapture::Volc(capture) => capture.set_gain(gain),
-            ActiveCapture::Webview(capture) => capture.set_gain(gain),
-        }
-    }
-
-    fn poll(&mut self, timeout: Duration) -> Option<Frame> {
-        match self {
-            ActiveCapture::Volc(capture) => capture.poll(timeout),
-            ActiveCapture::Webview(capture) => capture.poll(timeout),
-        }
-    }
-
-    fn overruns(&self) -> u64 {
-        match self {
-            ActiveCapture::Volc(capture) => capture.overruns(),
-            ActiveCapture::Webview(capture) => capture.overruns(),
-        }
-    }
-}
-
 struct EngineState {
     app: AppHandle,
     stats: Arc<Mutex<AudioStats>>,
-    webview: Arc<WebviewInput>,
-    backend: Arc<AtomicU8>,
     resource_dir: Option<PathBuf>,
     config: AudioConfig,
     client: Option<Arc<VoiceClient>>,
-    capture: Option<ActiveCapture>,
+    capture: Option<VolcCapture>,
     chain: Chain,
     gate: VoiceGate,
     encoder: Option<Encoder>,
-    active_backend: String,
-    fallback: bool,
     error: Option<String>,
     frames: u64,
     last_stats: Instant,
@@ -279,8 +193,6 @@ impl EngineState {
             }
             Command::Status(reply) => {
                 let _ = reply.send(AudioStatus {
-                    backend: self.active_backend.clone(),
-                    fallback: self.fallback,
                     error: self.error.clone(),
                     volc: crate::audio_volc::status(self.resource_dir.as_deref()),
                 });
@@ -289,11 +201,10 @@ impl EngineState {
     }
 
     fn list_devices(&mut self) -> Result<Vec<DeviceInfo>, String> {
-        if let Some(ActiveCapture::Volc(capture)) = self.capture.as_mut() {
+        if let Some(capture) = self.capture.as_mut() {
             return capture.devices();
         }
-        // 没有活动采集时临时建一个引擎；若当前回退在 webview，也仍然列出火山设备，
-        // 方便用户改选后重新尝试。
+        // 没有活动采集时临时建一个引擎，方便用户改选设备后重新尝试。
         capture::volc_devices(self.resource_dir.as_deref())
     }
 
@@ -307,7 +218,6 @@ impl EngineState {
             return;
         }
 
-        let backend_changed = previous.capture_backend != self.config.capture_backend;
         let device_changed = previous.input_device != self.config.input_device;
         let gain_changed = (previous.input_volume - self.config.input_volume).abs() > 0.001;
         let encoder_changed = previous.music_mode != self.config.music_mode
@@ -318,12 +228,9 @@ impl EngineState {
             || (previous.vad_threshold - self.config.vad_threshold).abs() > 0.001
             || previous.voice_hold_ms != self.config.voice_hold_ms
             || previous.preroll_ms != self.config.preroll_ms;
-        let chain_changed = previous.high_pass != self.config.high_pass
-            || previous.noise_suppressor != self.config.noise_suppressor
-            || (previous.gate_depth - self.config.gate_depth).abs() > 0.001;
         let ans_changed = previous.ans_mode != self.config.ans_mode;
 
-        if self.capture.is_none() || backend_changed || device_changed {
+        if self.capture.is_none() || device_changed {
             self.rebuild_capture();
         } else {
             if gain_changed {
@@ -332,7 +239,7 @@ impl EngineState {
                 }
             }
             if ans_changed {
-                if let Some(ActiveCapture::Volc(capture)) = self.capture.as_mut() {
+                if let Some(capture) = self.capture.as_mut() {
                     let _ = capture.set_ans(self.config.ans_mode);
                 }
             }
@@ -340,9 +247,7 @@ impl EngineState {
         if encoder_changed || self.encoder.is_none() {
             self.encoder = Encoder::new(&self.config).ok();
         }
-        if chain_changed || self.chain.names().is_empty() {
-            self.chain = self.build_chain();
-        }
+        self.chain = self.build_chain();
         if gate_changed {
             self.gate.configure(self.gate_config());
         }
@@ -363,18 +268,6 @@ impl EngineState {
         if self.config.high_pass {
             chain.push(Box::new(HighPass::new()));
         }
-        // 火山链路：AINS 已处理降噪，不再叠加本地噪声门。
-        if self.config.capture_backend == "webview"
-            && self.config.noise_suppressor == "gate"
-        {
-            chain.push(Box::new(NoiseGate::new(
-                self.config.vad_threshold,
-                self.config.gate_depth,
-            )));
-        }
-        if self.config.capture_backend != "webview" {
-            chain.push(Box::new(NoopProcessor));
-        }
         chain
     }
 
@@ -384,82 +277,29 @@ impl EngineState {
         }
         self.encoder = None;
         self.gate.reset();
-        self.webview.clear();
+        self.error = None;
 
-        let device = self.config.input_device.clone();
-        if self.config.capture_backend == "volc" {
-            let mut capture = VolcCapture::new(self.resource_dir.as_deref());
-            let mut ready = true;
-            if let Some(device) = device.as_deref() {
-                if let Err(error) = capture.select_device(device) {
-                    ready = false;
-                    self.report_fallback(error);
-                }
+        let mut capture = VolcCapture::new(self.resource_dir.as_deref());
+        let mut ready = true;
+        if let Some(device) = self.config.input_device.as_deref() {
+            if let Err(error) = capture.select_device(device) {
+                ready = false;
+                self.error = Some(error);
             }
-            if ready && self.config.input_volume != 1.0 {
-                capture.set_gain(self.config.input_volume);
+        }
+        if ready {
+            capture.set_gain(self.config.input_volume);
+            let _ = capture.set_ans(self.config.ans_mode);
+            match capture.start() {
+                Ok(()) => self.capture = Some(capture),
+                Err(error) => self.error = Some(error),
             }
-            if ready {
-                let _ = capture.set_ans(self.config.ans_mode);
-                match capture.start() {
-                    Ok(()) => {
-                        self.capture = Some(ActiveCapture::Volc(capture));
-                        self.enter_backend("volc", false, None);
-                    }
-                    Err(error) => {
-                        self.report_fallback(error);
-                        self.start_webview();
-                    }
-                }
-            } else {
-                self.start_webview();
-            }
-        } else {
-            self.start_webview();
         }
         self.gate.configure(self.gate_config());
         self.chain = self.build_chain();
         self.encoder = Encoder::new(&self.config).ok();
         self.running = self.capture.is_some();
         self.update_stats();
-    }
-
-    fn start_webview(&mut self) {
-        let mut capture = WebviewCapture::new(self.webview.clone());
-        capture.set_gain(self.config.input_volume);
-        match capture.start() {
-            Ok(()) => {
-                self.capture = Some(ActiveCapture::Webview(capture));
-            }
-            Err(error) => {
-                self.error = Some(error);
-                self.capture = None;
-            }
-        }
-    }
-
-    fn report_fallback(&mut self, error: String) {
-        self.fallback = true;
-        self.error = Some(error.clone());
-        self.enter_backend("webview", true, Some(error));
-    }
-
-    fn enter_backend(&mut self, name: &str, fallback: bool, error: Option<String>) {
-        self.active_backend = name.to_string();
-        self.fallback = fallback;
-        self.error = error.clone();
-        self.backend.store(
-            if name == "volc" {
-                BACKEND_VOLC
-            } else {
-                BACKEND_WEBVIEW
-            },
-            Ordering::Relaxed,
-        );
-        let _ = self.app.emit(
-            "ts://audio-backend",
-            json!({ "backend": name, "fallback": fallback, "error": error }),
-        );
     }
 
     fn teardown(&mut self) {
@@ -470,7 +310,7 @@ impl EngineState {
         self.encoder = None;
         self.gate.reset();
         self.gate.set_muted(true);
-        self.webview.clear();
+        self.error = None;
         self.update_stats();
     }
 
@@ -546,8 +386,7 @@ impl EngineState {
             .map(|capture| capture.overruns())
             .unwrap_or(0);
         let (device, active) = match self.capture.as_ref() {
-            Some(ActiveCapture::Volc(capture)) => (capture.device(), capture.is_running()),
-            Some(ActiveCapture::Webview(_)) => (self.config.input_device.clone(), true),
+            Some(capture) => (capture.device(), capture.is_running()),
             None => (self.config.input_device.clone(), false),
         };
         if let Ok(mut stats) = self.stats.lock() {
@@ -558,12 +397,8 @@ impl EngineState {
             stats.mic_gate = self.gate.is_open();
             stats.mic_frames = self.frames;
             stats.mic_overruns = overruns;
-            stats.backend = self.active_backend.clone();
-            stats.ans_mode = if self.active_backend == "volc" {
-                self.config.ans_mode
-            } else {
-                0
-            };
+            stats.ans_mode = self.config.ans_mode;
+            stats.error = self.error.clone();
         }
     }
 }

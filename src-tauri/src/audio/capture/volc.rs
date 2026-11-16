@@ -203,10 +203,6 @@ impl Capture for VolcCapture {
             std::thread::sleep(Duration::from_millis(2));
         }
     }
-
-    fn overruns(&self) -> u64 {
-        VolcCapture::overruns(self)
-    }
 }
 
 impl Drop for VolcCapture {

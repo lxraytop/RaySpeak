@@ -48,7 +48,7 @@ npm run app:build
 - `tauri-run.mjs` 会把 BuildTools 的 `cl.exe` 与 Windows SDK 的 `rc.exe`
   补进 `PATH`；直接 cargo 构建时若报 `RC.EXE`/找不到 `cl.exe`，手动补两段路径即可。
 
-火山 SDK（可选，缺失时自动回退浏览器采集）首次构建前执行：
+火山 SDK（可选，缺失时应用可构建但麦克风不可用）首次构建前执行：
 
 ```bash
 npm run volc:fetch                  # 默认从 ../_volc_probe/verify 复制

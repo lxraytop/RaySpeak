@@ -25,14 +25,10 @@ impl Processor for HighPass {
             *sample = output;
         }
     }
-
-    fn name(&self) -> &'static str {
-        "highpass"
-    }
 }
 
 /// 软噪声门：低于阈值时整帧压到 -depth dB，开得快、关得慢。
-/// 只用于 WebView 回退链路；火山链路由 AINS 承担降噪。
+/// 只用于 `--mic-diag` 的对照分析；实际发送链路的降噪由 veRTC AINS 承担。
 pub struct NoiseGate {
     threshold_db: f32,
     depth_db: f32,
@@ -75,10 +71,6 @@ impl Processor for NoiseGate {
             gain += step;
             *sample *= gain;
         }
-    }
-
-    fn name(&self) -> &'static str {
-        "noise-gate"
     }
 }
 

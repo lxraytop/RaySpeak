@@ -12,32 +12,36 @@ TeamSpeak 协议、`Client::send_voice` 的包格式与调用时序、屏幕共�
 - 新增 `src-tauri/src/audio/`：`AudioService` 独占一个后台线程，
   `Capture(poll) → ProcessorChain → VoiceGate → Encoder → Client::send_voice`。
   配置走命令通道，状态经 `Arc<Mutex<AudioStats>>` 与事件上报。
-- `Frame` 统一为 48 kHz / 单声道 / f32 / 20 ms；门控、编码、发包两条采集链路完全共用。
+- `Frame` 统一为 48 kHz / 单声道 / f32 / 20 ms。
 - `VoiceGate` 承接 VAD / PTT / 常开、保持时长、开闸前预录（`preroll_ms`）与起停淡入淡出。
-- 前端 `useVoice.ts` 删除编码器、VAD、预滚与电平计算，只保留 WebView 回退的 PCM 转发
-  与播放（Opus 解码、重排、抖动缓冲、每用户增益）。
+- 前端 `useVoice.ts` 删除编码器、VAD、预滚与电平计算，只保留播放
+  （Opus 解码、重排、抖动缓冲、每用户增益）。
 - 删除 `cpal`、`aec-rs-sys`（SpeexDSP）、`nnnoiseless`（RNNoise）、`resample_into`
   与 ±0.5% 时钟漂移伺服；构建不再需要 libclang。
 
-### 火山采集与 AI 降噪
+### 采集只有 veRTC 一条链路（浏览器采集已移除）
 
 - `shim/volc_audio.cc` 封装 veRTC 内部采集：不进房、不鉴权、不推流，只取
   `onRecordAudioFrame`；回调线程只做 i16→f32 与 ringbuf 写入，不加锁不分配。
 - `audio_volc.rs` 用 `LOAD_WITH_ALTERED_SEARCH_PATH` 从 `resources/volc` 加载 DLL，
-  构建期 `/DELAYLOAD:VolcEngineRTC.dll`：DLL 缺失时进程仍能启动并自动回退。
+  构建期 `/DELAYLOAD:VolcEngineRTC.dll`：DLL 缺失时进程仍能启动，但麦克风不可用。
 - `setAnsMode(0..4)` 控制降噪，默认 3（AINS：`common_ainr.model` + `crn.model`）。
   AppId 只从 `RAYSPEAK_VOLC_APPID` 或 `resources/volc/appid.txt` 读取，不入库不落日志。
-- 采集失败（SDK/AppId/设备）自动切浏览器：`getUserMedia` + AudioWorklet 切 960 样本，
-  `audio_push_frame` 注入 PCM；`ts://audio-backend` 携带 `{ backend, fallback, error }`。
+- **移除浏览器回退**：删除 `capture/webview.rs`、`audio_push_frame`、`ts://audio-backend`
+  与前端 `getUserMedia` 采集。采集失败（SDK/AppId/设备）时错误写入
+  `audio_stats.error` / `audio_status.error`，设置页诊断卡显示原因。
+  这样做的代价是 SDK 不可用即无声，但避免了两套采集的语义分叉。
+- 设置页的本地测试 / 自听 / 校准仍用 `getUserMedia`，仅在用户点击时临时读麦克风，
+  并先通过 `onAudioTestHold` 让后端停采集。
 
 ### 设置与配置
 
-- 新增「采集后端」（火山 / 浏览器）与「AI 降噪」卡片（开关 + 0..4 档位 + veRTC 设备下拉 +
-  可用性提示）；设备选择同时绑定 veRTC ID（`nativeInput`）与浏览器 deviceId（`inputDevice`）。
-- 移除「降噪方式」里的 SpeexDSP / RNNoise 与「原生采集」开关；降噪方式只保留
-  off / gate / chromium，并注明仅在浏览器链路生效。
-- 配置档新增 `captureBackend` / `ansMode`（`AUDIO_PROFILE_KEYS` 现为 22 项）；
-  旧配置迁移：`nativeMic: true → volc`，未知后端默认 `volc`，`speex/rnnoise → gate`。
+- 新增「AI 降噪」卡片（开关 + 0..4 档位 + veRTC 设备下拉 + 可用性提示）。
+- 移除只对浏览器链路有效的设置项：采集后端、降噪方式、门的深度、回声消除、
+  自动增益、浏览器设备选择及其预设。
+- 配置档新增 `ansMode`（`AUDIO_PROFILE_KEYS` 现为 16 项）；
+  旧配置里的 `captureBackend`/`inputDevice`/`noiseSuppressor` 等字段升级时直接忽略，
+  `nativeMic: true` 的旧用户默认就落在 veRTC。
 
 ### 构建与打包
 
@@ -59,13 +63,15 @@ TeamSpeak 协议、`Client::send_voice` 的包格式与调用时序、屏幕共�
   缺少 `openh264-4.dll` 时报 `0x8007007E`，补 DLL 后恢复。
 - `--mic-diag 3`：144000 样本 / 3 s，设备名正确，SDK 打印 ByteNN 3.4.26（模型已加载）；
   静音房间 raw −74.7 dBFS → AI 档 −78.3 dBFS。
-- 重命名 `VolcEngineRTC.dll` 后冷启动：`--audio-status` 报错但不崩溃（回退路径生效）。
-- `npm run typecheck`、`npm run audio:check`（8/8）、`cargo test --lib`（33 项）、
-  `npm run build` 通过。
+- 重命名 `VolcEngineRTC.dll` 后冷启动：`--audio-status` 报错但不崩溃；
+  移除回退后表现为「麦克风不可用」，进程与播放不受影响。
+- 移除浏览器采集后：`npm run typecheck`、`npm run audio:check`（8/8）、
+  `cargo test --lib`（33 项）通过；设置页在 `?screen=settings&section=audio&demo=1`
+  下只剩 veRTC 设备/AI 降噪/高通，无残留的浏览器选项。
 - `npm run app:build` 成功（release 3m12s；NSIS 包 36.8 MiB）。
   `target/release/rayspeak.exe --audio-status` 在「exe 同目录放 `volc/`」的安装布局下
-  返回 `{"compiled":true,"dllLoaded":true,"appId":false}`——AppId 缺失时只降级，
-  不影响启动。
+  返回 `{"compiled":true,"dllLoaded":true,"appId":false}`——缺 AppId 时麦克风不可用，
+  但不影响进程启动。
 
 ### 尚未完成
 

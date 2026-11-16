@@ -11,16 +11,14 @@ pub struct AudioStats {
     pub mic_gate: bool,
     pub mic_frames: u64,
     pub mic_overruns: u64,
-    /// 实际生效的采集后端：volc / webview
-    pub backend: String,
     pub ans_mode: i32,
+    /// 采集启动失败的原因；成功时为 None
+    pub error: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AudioStatus {
-    pub backend: String,
-    pub fallback: bool,
     pub error: Option<String>,
     pub volc: crate::audio_volc::VolcStatus,
 }

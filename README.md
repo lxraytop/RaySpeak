@@ -43,7 +43,7 @@
 - 语音：WebCodecs Opus 编解码 + WebAudio
   - 采集走火山 veRTC 内部采集（可选 AI 降噪 AINS 0–4 档），
     回调入 ringbuf 后在 Rust 侧分帧/门控/Opus 编码 → `send_voice_data`；
-    SDK 不可用时自动回退浏览器采集（AudioWorklet 20 ms 分帧）
+    SDK/AppId 不可用时麦克风不可用，设置页会显示原因
   - 收包 `ts://voice` → 每用户独立解码器 → 抖动缓冲后按用户音量播放
   - 本地静音 / 闭麦 / 单用户音量与本地静音，说话绿圈由收包时间和
     本地音量推导
@@ -118,7 +118,8 @@ npm run app:build
 ```
 
 火山 SDK 的 AppId 不写进代码：启动前设置环境变量 `RAYSPEAK_VOLC_APPID`，
-或写 `src-tauri/resources/volc/appid.txt`。缺省时启动仍正常，采集自动回退浏览器。
+或写 `src-tauri/resources/volc/appid.txt`。缺省时启动仍正常，但麦克风不可用
+（设置页「采集与 AI 降噪」会显示原因）。
 
 产物：
 

@@ -76,7 +76,7 @@ Rust/前端都**不得**再按 `ChannelDto.order` 数值排序。
 - 文件：`list_files`、`upload_file`、`download_file`、`delete_file`
 - 语音：`set_voice_enabled`、`send_voice_data`、`set_audio_state`、
   `apply_audio_config`、`audio_list_devices`、`audio_status`、`audio_set_ptt`、
-  `audio_stats`、`audio_push_frame`
+  `audio_stats`、`probe_mic_devices`
 - 应用：`get_app_info`、`open_data_dir`、`take_deep_link`、`send_plugin_command_backend`
 
 ### 图标与头像
@@ -203,53 +203,52 @@ ServerQuery 会话。真正的开关是 `channelsubscribeall`：连接成功后 
 
 ### 语音
 
-音频在 0.4 起是「Rust 采集服务 + 前端播放」的单链路结构。前端不再编码、不做门控；
-`useVoice.ts` 只负责播放与 WebView 回退采集的 PCM 转发。
+音频在 0.4 起是「Rust 采集 + 前端播放」的单链路结构。前端不再采集、编码或门控；
+`useVoice.ts` 只负责播放。麦克风由 veRTC 内部采集独占，没有浏览器回退。
 
 ```
-Capture(volc | webview) ─► ProcessorChain ─► VoiceGate ─► Encoder ─► Client::send_voice
-        ▲                        │              │
-        │                        └ 高通/噪声门  └ VAD / PTT / hold / preroll
-        └ audio_push_frame（仅 webview 回退，前端 AudioWorklet 注入 PCM）
+VolcCapture ─► ProcessorChain(高通) ─► VoiceGate ─► Encoder ─► Client::send_voice
+     ▲                    │                │
+     │                    └ 高通滤波        └ VAD / PTT / hold / preroll
+     └ veRTC 20ms 回调 → i16/f32 → ringbuf
 ```
 
 `src-tauri/src/audio/`：
 
 | 文件 | 作用 |
 |---|---|
-| `mod.rs` | `AudioService`：单后台线程、命令通道、`ts://mic-activity` / `ts://audio-backend` |
+| `mod.rs` | `AudioService`：单后台线程、命令通道、`ts://mic-activity` |
 | `config.rs` | `AudioConfig`（camelCase，整体下发，不做增量补丁） |
 | `capture/mod.rs` | `Capture` trait、`Frame`（48 kHz / 单声道 / f32 / 20 ms） |
 | `capture/volc.rs` | 火山 veRTC 内部采集，经 `audio_volc.rs` + `shim/volc_audio.cc` 调用 SDK |
-| `capture/webview.rs` | 回退链路：PCM 由前端 IPC 注入，同样的 `poll` 语义 |
-| `process/` | `Processor` 链：`HighPass`、`NoiseGate`（仅 webview）、`Noop`、DFN 插槽 |
+| `process/` | `Processor` 链：`HighPass`、DFN 插槽（`NoiseGate` 仅供 `--mic-diag`） |
 | `gate.rs` | `VoiceGate`：vad / ptt / open、保持时长、开闸前预录、起停淡入淡出 |
 | `encode.rs` | `audiopus` 编码（10/20/40/60 ms，音乐模式立体声与 codec 5） |
-| `stats.rs` | `AudioStats`（保留旧字段语义）+ `AudioStatus` |
+| `stats.rs` | `AudioStats`（含 `error`）+ `AudioStatus` |
 
-- **火山链路（默认）**：`veRTC` 自己管理设备与 3A，`setAnsMode(0..4)` 控制降噪，
-  3 = AINS（`common_ainr.model` + `crn.model`，与 NN 同族）。消息回调只把 i16 转成
+- **采集**：`veRTC` 管理设备与 3A，`setAnsMode(0..4)` 控制降噪，
+  3 = AINS（`common_ainr.model` + `crn.model`）。消息回调只把 i16 转成
   f32 压进 lock-free ringbuf，Rust 侧 20 ms 取一帧。
-- **回退链路**：火山启动失败（SDK 缺失、AppId 缺失、设备被独占）时自动切到
-  `webview`，前端 `getUserMedia` + AudioWorklet 切 960 样本一帧，
-  `audio_push_frame` 把 f32（小端，base64）交给 Rust；门控/编码/发包与火山完全一致。
-  `ts://audio-backend` 携带 `{ backend, fallback, error }`，前端据此开麦或提示。
+- **失败即静音**：SDK 缺失、AppId 缺失、设备被独占时采集直接失败，
+  错误写入 `audio_stats.error` / `audio_status.error`，设置页诊断卡显示原因；
+  不提供浏览器兜底（AI 降噪只作用于 SDK 自己的采集器，保留第二条链路只会语义分叉）。
 - **门控**：`vad` 阈值由前端按「自动/手动」算好后下发；`hold` 内保持开闸；
   关闸帧做 10 ms 淡出，开闸时把最多 `preroll_ms` 的预录拼进首帧。
-- **设备**：veRTC 设备 ID 存在 `nativeInput`，与浏览器 `deviceId`（`inputDevice`）
-  在选择时同时绑定，回退时仍用同一支麦克风。
+- **设备**：只存 veRTC 设备 ID（`nativeInput`）；找不到指定设备时直接报错。
 - **诊断**：`ts://mic-activity` 驱动说话绿圈与设置页电平条；`audio_stats` 暴露
   `micActive / micDevice / micRate / micLevelDb / micGate / micFrames / micOverruns /
-  backend / ansMode`。`--mic-diag` / `--mic-scan` 同样走 veRTC 采集。
+  ansMode / error`。`--mic-diag` / `--mic-scan` 同样走 veRTC 采集。
+  设置页「本地测试 / 自听 / 校准」是唯一还会用 `getUserMedia` 的地方，
+  只在用户点击时临时读麦克风，并先让后端停采集。
 - **播放**：只有 WebView 一条路径（Chromium 音频栈 + WebCodecs Opus）；接收侧按
   `packetId` 重排、丢包用上一帧衰减掩盖、每用户独立解码器与增益。
 
 > SDK 以 `LOAD_WITH_ALTERED_SEARCH_PATH` 从 `resources/volc` 加载，并延迟绑定
-> `VolcEngineRTC.dll`；重命名 DLL 后进程仍能启动并自动回退浏览器采集。
+> `VolcEngineRTC.dll`；重命名 DLL 后进程仍能启动，但麦克风不可用。
 
-**为什么删掉 cpal / SpeexDSP / RNNoise**：AI 降噪只作用于 veRTC 自己的采集器
-（外部推帧时 AI 档输出数字静音），保留 cpal 等于保留一条拿不到 AI 降噪的死路；
-三套采集还带来三倍设备管理与时钟漂移问题。现在只有 veRTC 与浏览器两级回退。
+**为什么删掉 cpal / SpeexDSP / RNNoise / 浏览器采集**：AI 降噪只作用于 veRTC
+自己的采集器（外部推帧时 AI 档输出数字静音），其他链路要么拿不到 AI 降噪，
+要么带来设备管理与时钟漂移问题。现在只有一条采集链路，语义唯一。
 
 ### 屏幕共享（独立页面）
 

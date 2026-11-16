@@ -1,7 +1,6 @@
 //! 采集层：统一输出 48 kHz / 单声道 / f32 的 20 ms 帧。
 
 pub mod volc;
-pub mod webview;
 
 use std::path::Path;
 use std::time::Duration;
@@ -9,7 +8,7 @@ use std::time::Duration;
 use serde::Serialize;
 
 pub const RATE: u32 = 48_000;
-/// 20 ms 一帧：veRTC 固定按 20 ms 回调，WebView 按设置切片后也是这个尺寸。
+/// 20 ms 一帧：veRTC 固定按 20 ms 回调。
 pub const FRAME_SAMPLES: usize = 960;
 
 #[derive(Debug, Clone)]
@@ -43,10 +42,6 @@ pub trait Capture: Send {
     fn set_gain(&mut self, gain: f32);
     /// 阻塞至多 timeout，返回一帧；None = 超时
     fn poll(&mut self, timeout: Duration) -> Option<Frame>;
-    /// 采集侧丢帧计数（ringbuf 溢出等）
-    fn overruns(&self) -> u64 {
-        0
-    }
 }
 
 pub fn volc_devices(resource_dir: Option<&Path>) -> Result<Vec<DeviceInfo>, String> {

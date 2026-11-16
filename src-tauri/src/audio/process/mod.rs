@@ -2,13 +2,11 @@
 
 pub mod dfn;
 pub mod filters;
-pub mod noop;
 
 use crate::audio::capture::Frame;
 
 pub trait Processor: Send {
     fn process(&mut self, frame: &mut Frame);
-    fn name(&self) -> &'static str;
 }
 
 #[derive(Default)]
@@ -31,9 +29,5 @@ impl Chain {
         for processor in self.processors.iter_mut() {
             processor.process(frame);
         }
-    }
-
-    pub fn names(&self) -> Vec<&'static str> {
-        self.processors.iter().map(|item| item.name()).collect()
     }
 }

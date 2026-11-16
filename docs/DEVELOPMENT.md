@@ -61,7 +61,8 @@ npm run volc:fetch -- --download   # 从官方直链下载
 
 产物在 `src-tauri/resources/volc/`（运行库 + 模型，打包进安装包）与
 `src-tauri/volc-sdk/`（编译期头文件与导入库），两者都被 `.gitignore` 排除。
-缺少 SDK 时 `shim/volc_audio.cc` 不参与编译，应用仍能构建，运行期自动回退浏览器采集。
+缺少 SDK 时 `shim/volc_audio.cc` 不参与编译，应用仍能构建，但麦克风不可用
+（采集只有 veRTC 一条链路，没有浏览器兜底）。
 
 AppId 只从 `RAYSPEAK_VOLC_APPID` 或 `src-tauri/resources/volc/appid.txt`
 （未入库）读取。注意 `resources/volc/**/*` 会整体打进安装包：放了 `appid.txt`
