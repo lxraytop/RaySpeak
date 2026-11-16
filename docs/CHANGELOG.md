@@ -2,6 +2,73 @@
 
 记录 RaySpeak 的功能演进与协议层修正。`0.3.0` 之前的批次按分支归档；当前版本 `0.3.0`。
 
+## 未发布 · 分支 `feat/audio-rewrite` · 音频子系统重构（火山 veRTC + 统一管线）
+
+按 `TASK-audio-rewrite.md` 推翻原有三套采集，改为「一个 Rust 采集服务 + 前端只播放」。
+TeamSpeak 协议、`Client::send_voice` 的包格式与调用时序、屏幕共享与 UI 视觉均未改动。
+
+### 架构
+
+- 新增 `src-tauri/src/audio/`：`AudioService` 独占一个后台线程，
+  `Capture(poll) → ProcessorChain → VoiceGate → Encoder → Client::send_voice`。
+  配置走命令通道，状态经 `Arc<Mutex<AudioStats>>` 与事件上报。
+- `Frame` 统一为 48 kHz / 单声道 / f32 / 20 ms；门控、编码、发包两条采集链路完全共用。
+- `VoiceGate` 承接 VAD / PTT / 常开、保持时长、开闸前预录（`preroll_ms`）与起停淡入淡出。
+- 前端 `useVoice.ts` 删除编码器、VAD、预滚与电平计算，只保留 WebView 回退的 PCM 转发
+  与播放（Opus 解码、重排、抖动缓冲、每用户增益）。
+- 删除 `cpal`、`aec-rs-sys`（SpeexDSP）、`nnnoiseless`（RNNoise）、`resample_into`
+  与 ±0.5% 时钟漂移伺服；构建不再需要 libclang。
+
+### 火山采集与 AI 降噪
+
+- `shim/volc_audio.cc` 封装 veRTC 内部采集：不进房、不鉴权、不推流，只取
+  `onRecordAudioFrame`；回调线程只做 i16→f32 与 ringbuf 写入，不加锁不分配。
+- `audio_volc.rs` 用 `LOAD_WITH_ALTERED_SEARCH_PATH` 从 `resources/volc` 加载 DLL，
+  构建期 `/DELAYLOAD:VolcEngineRTC.dll`：DLL 缺失时进程仍能启动并自动回退。
+- `setAnsMode(0..4)` 控制降噪，默认 3（AINS：`common_ainr.model` + `crn.model`）。
+  AppId 只从 `RAYSPEAK_VOLC_APPID` 或 `resources/volc/appid.txt` 读取，不入库不落日志。
+- 采集失败（SDK/AppId/设备）自动切浏览器：`getUserMedia` + AudioWorklet 切 960 样本，
+  `audio_push_frame` 注入 PCM；`ts://audio-backend` 携带 `{ backend, fallback, error }`。
+
+### 设置与配置
+
+- 新增「采集后端」（火山 / 浏览器）与「AI 降噪」卡片（开关 + 0..4 档位 + veRTC 设备下拉 +
+  可用性提示）；设备选择同时绑定 veRTC ID（`nativeInput`）与浏览器 deviceId（`inputDevice`）。
+- 移除「降噪方式」里的 SpeexDSP / RNNoise 与「原生采集」开关；降噪方式只保留
+  off / gate / chromium，并注明仅在浏览器链路生效。
+- 配置档新增 `captureBackend` / `ansMode`（`AUDIO_PROFILE_KEYS` 现为 22 项）；
+  旧配置迁移：`nativeMic: true → volc`，未知后端默认 `volc`，`speex/rnnoise → gate`。
+
+### 构建与打包
+
+- `npm run volc:fetch` 复制并校验 SDK（`VolcEngineRTC.dll` / `RTCFFmpeg.dll` /
+  `openh264-4.dll` / `pthreadVC2.dll` / `AUDIO_MODEL/models`，≈67 MB），
+  产物在 `resources/volc/` 与 `volc-sdk/`，均被 `.gitignore` 排除。
+- `build.rs` 在 SDK 缺失时只编译 stub；存在时用 `cc` 编译 shim（必须 `/utf-8`，
+  否则中文注释在 GBK 下吞行），并补齐 MSVC/SDK 头文件与 `delayimp.lib`。
+- `tauri.conf.json` 新增 `resources/volc/**/* → volc/`；`tauri-run.mjs` 补 `cl.exe`/`rc.exe` 的 PATH。
+
+### 诊断
+
+- `rayspeak.exe --audio-status`：分别报告 compiled / dllLoaded / appId / error。
+- `--mic-diag` / `--mic-scan` 改走 veRTC 采集，不再依赖 cpal。
+
+### 验证记录（本机）
+
+- `--audio-status`：`compiled:true, dllLoaded:true, appId:true`；
+  缺少 `openh264-4.dll` 时报 `0x8007007E`，补 DLL 后恢复。
+- `--mic-diag 3`：144000 样本 / 3 s，设备名正确，SDK 打印 ByteNN 3.4.26（模型已加载）；
+  静音房间 raw −74.7 dBFS → AI 档 −78.3 dBFS。
+- 重命名 `VolcEngineRTC.dll` 后冷启动：`--audio-status` 报错但不崩溃（回退路径生效）。
+- `npm run typecheck`、`npm run audio:check`（8/8）、`cargo test --lib`（33 项）、
+  `npm run build` 通过。
+
+### 尚未完成
+
+- 双机 + 真实服务器的人工听感验收（S0 基线未录：需要真人对着麦克风录安静/键盘/外放三类样本）。
+- 采集到 `send_voice` 的 P95 延迟、连续 2 h 稳定性、单核 CPU 占用未实测。
+- 打包安装包后的 `resources/volc` 路径未验证（`app:build` 未在本批次执行）。
+
 ## 0.3.0 · 分支 `feat/screen-share-easytier` · 屏幕共享（EasyTier + WebRTC）
 
 新增独立「共享」页：屏幕画面经 EasyTier 公共节点组网、由 WebRTC 传输，

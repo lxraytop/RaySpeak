@@ -4,51 +4,55 @@
 // 用法：rayspeak.exe --mic-diag [秒数]
 // 产物：mic-diag-raw.wav、mic-diag-processed.wav、mic-diag.json
 //
-// 这些指标用来区分三类完全不同的“电流声”：
-//   1. 工频哼声（hum）：50/60 Hz 及其谐波能量占比高 → 供电/接地/线材问题
-//   2. 宽带嘶声（hiss）：>8 kHz 能量占比高、底噪高 → 麦克风自噪或增益过大
-//   3. 断点（clicks）：相邻样本差值的离群点多、且集中在帧边界 → 代码丢帧/错位
+// 采集走 veRTC 内部采集（与真实发送同一条链路）；SDK 不可用时明确报错，
+// 不再退回 cpal —— 那条路径已经在本次重构里删除。
 
 use std::f32::consts::PI;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use serde_json::{json, Value};
 
-use crate::audio::MicDsp;
+use crate::audio::capture::{Capture, Frame, RATE};
+use crate::audio::process::filters::{limit, HighPass, NoiseGate};
+use crate::audio::process::Chain;
 
 const FFT_SIZE: usize = 4096;
 const HOP: usize = 2048;
+const CHUNK: usize = 480;
 
 pub fn run(seconds: f32) -> String {
     let seconds = seconds.clamp(1.0, 30.0);
-    let host = cpal::default_host();
-    let Some(device) = host.default_input_device() else {
-        return json!({ "ok": false, "error": "没有默认输入设备" }).to_string();
-    };
-    let name = device.to_string();
-    let (config, samples) = match record(&device, seconds) {
+    let default_device = crate::audio::capture::volc::list_devices(None)
+        .ok()
+        .and_then(|devices| devices.into_iter().find(|device| device.is_default));
+    let (_, samples) = match record(default_device.as_ref().map(|d| d.id.as_str()), seconds) {
         Ok(result) => result,
-        Err(error) => return json!({ "ok": false, "device": name, "error": error }).to_string(),
+        Err(error) => {
+            return json!({ "ok": false, "error": error }).to_string();
+        }
     };
-    let rate = config.sample_rate as f32;
+    let device = default_device
+        .map(|device| device.name)
+        .unwrap_or_else(|| "系统默认".to_string());
+    let rate = RATE as f32;
 
-    let _ = write_wav("mic-diag-raw.wav", &samples, config.sample_rate);
+    let _ = write_wav("mic-diag-raw.wav", &samples, RATE);
 
-    // 同一段信号过一遍真实 DSP 链，用于对比“处理是否引入额外噪声”。
-    let mut dsp = MicDsp::new();
+    // 同一段信号过一遍真实处理链，用于对比“处理是否引入额外噪声”。
+    let mut chain = Chain::new();
+    chain.push(Box::new(HighPass::new()));
+    chain.push(Box::new(NoiseGate::new(-45.0, 18.0)));
     let mut processed = samples.clone();
-    for chunk in processed.chunks_mut(480) {
-        if chunk.len() < 480 {
+    for chunk in processed.chunks_mut(CHUNK) {
+        if chunk.len() < CHUNK {
             break;
         }
-        dsp.high_pass(chunk, true);
-        dsp.gate(chunk, -45.0, 18.0);
-        MicDsp::limit(chunk);
+        let mut frame = Frame::new(chunk.to_vec(), 0);
+        chain.process(&mut frame);
+        chunk.copy_from_slice(&frame.pcm);
+        limit(chunk);
     }
-    let _ = write_wav("mic-diag-processed.wav", &processed, config.sample_rate);
+    let _ = write_wav("mic-diag-processed.wav", &processed, RATE);
 
     let raw = analyze(&samples, rate);
     let after = analyze(&processed, rate);
@@ -56,9 +60,9 @@ pub fn run(seconds: f32) -> String {
 
     json!({
         "ok": true,
-        "device": name,
-        "sampleRate": config.sample_rate,
-        "channels": config.channels,
+        "device": device,
+        "sampleRate": RATE,
+        "channels": 1,
         "seconds": seconds,
         "raw": raw,
         "processed": after,
@@ -69,47 +73,58 @@ pub fn run(seconds: f32) -> String {
 }
 
 /// 逐个打开所有输入设备录 1.2 秒，报告哪个设备真的有信号。
-/// 用于判断「默认麦克风是静音的」还是「整个采集链路有问题」。
 pub fn scan() -> String {
     scan_devices(1.2)
 }
 
 pub fn scan_devices(seconds: f32) -> String {
-    let host = cpal::default_host();
-    let default_name = host.default_input_device().map(|device| device.to_string());
-    let mut rows = Vec::new();
-    if let Ok(devices) = host.input_devices() {
-        for device in devices {
-            let name = device.to_string();
-            let row = match record(&device, seconds) {
-                Ok((config, samples)) => {
-                    let peak = samples.iter().fold(0.0f32, |acc, v| acc.max(v.abs()));
-                    let rms = (samples
-                        .iter()
-                        .map(|v| (v * v) as f64)
-                        .sum::<f64>()
-                        / samples.len().max(1) as f64)
-                        .sqrt() as f32;
-                    json!({
-                        "device": name,
-                        "default": default_name.as_deref() == Some(name.as_str()),
-                        "sampleRate": config.sample_rate,
-                        "channels": config.channels,
-                        "peakDbfs": round1(db(peak)),
-                        "rmsDbfs": round1(db(rms)),
-                        "hasSignal": db(rms) > -60.0,
-                        "samples": samples.len(),
-                    })
-                }
-                Err(error) => json!({
-                    "device": name,
-                    "default": default_name.as_deref() == Some(name.as_str()),
-                    "error": error,
-                    "hasSignal": false,
-                }),
-            };
-            rows.push(row);
+    let devices = match crate::audio::capture::volc::list_devices(None) {
+        Ok(devices) => devices,
+        Err(error) => {
+            return json!({
+                "ok": false,
+                "error": format!("无法枚举输入设备：{error}"),
+                "devices": [],
+                "working": [],
+                "advice": "确认火山 veRTC SDK 已随应用安装（resources/volc），并配置了 AppId",
+            })
+            .to_string();
         }
+    };
+    let default_name = devices
+        .iter()
+        .find(|device| device.is_default)
+        .map(|device| device.name.clone());
+    let mut rows = Vec::new();
+    for device in &devices {
+        let row = match record(Some(&device.id), seconds) {
+            Ok((_, samples)) => {
+                let peak = samples.iter().fold(0.0f32, |acc, v| acc.max(v.abs()));
+                let rms = (samples
+                    .iter()
+                    .map(|v| (v * v) as f64)
+                    .sum::<f64>()
+                    / samples.len().max(1) as f64)
+                    .sqrt() as f32;
+                json!({
+                    "device": device.name,
+                    "default": device.is_default,
+                    "sampleRate": RATE,
+                    "channels": 1,
+                    "peakDbfs": round1(db(peak)),
+                    "rmsDbfs": round1(db(rms)),
+                    "hasSignal": db(rms) > -60.0,
+                    "samples": samples.len(),
+                })
+            }
+            Err(error) => json!({
+                "device": device.name,
+                "default": device.is_default,
+                "error": error,
+                "hasSignal": false,
+            }),
+        };
+        rows.push(row);
     }
     let working: Vec<&str> = rows
         .iter()
@@ -130,80 +145,29 @@ pub fn scan_devices(seconds: f32) -> String {
     .to_string()
 }
 
-fn record(
-    device: &cpal::Device,
-    seconds: f32,
-) -> Result<(cpal::StreamConfig, Vec<f32>), String> {
-    let supported = device
-        .default_input_config()
-        .map_err(|error| error.to_string())?;
-    let config = supported.config();
-    let channels = config.channels as usize;
-    let format = supported.sample_format();
-    let buffer = Arc::new(Mutex::new(Vec::<f32>::with_capacity(
-        (config.sample_rate as f32 * seconds) as usize,
-    )));
-    let done = Arc::new(AtomicBool::new(false));
-
-    let tap = buffer.clone();
-    let finish = done.clone();
-    let target = (config.sample_rate as f32 * seconds) as usize;
-    let push = move |data: Vec<f32>| {
-        if let Ok(mut guard) = tap.lock() {
-            guard.extend_from_slice(&data);
-            if guard.len() >= target {
-                finish.store(true, Ordering::Relaxed);
-            }
-        }
-    };
-
-    let build = match format {
-        cpal::SampleFormat::F32 => {
-            let mut mono = Vec::<f32>::new();
-            device.build_input_stream(
-                config,
-                move |data: &[f32], _| {
-                    mono.clear();
-                    for frame in data.chunks_exact(channels) {
-                        mono.push(frame.iter().sum::<f32>() / channels as f32);
-                    }
-                    push(mono.clone());
-                },
-                |_| {},
-                None,
-            )
-        }
-        cpal::SampleFormat::I16 => {
-            let mut mono = Vec::<f32>::new();
-            device.build_input_stream(
-                config,
-                move |data: &[i16], _| {
-                    mono.clear();
-                    for frame in data.chunks_exact(channels) {
-                        let sum: f32 = frame.iter().map(|v| *v as f32 / 32768.0).sum();
-                        mono.push(sum / channels as f32);
-                    }
-                    push(mono.clone());
-                },
-                |_| {},
-                None,
-            )
-        }
-        _ => return Err("不支持的输入采样格式".to_string()),
-    };
-    let stream = build.map_err(|error| error.to_string())?;
-    stream.play().map_err(|error| error.to_string())?;
-
-    let deadline = Instant::now() + Duration::from_secs_f32(seconds + 2.0);
-    while !done.load(Ordering::Relaxed) && Instant::now() < deadline {
-        std::thread::sleep(Duration::from_millis(20));
+fn record(device: Option<&str>, seconds: f32) -> Result<(String, Vec<f32>), String> {
+    let mut capture = crate::audio::capture::volc::VolcCapture::new(None);
+    if let Some(device) = device {
+        capture.select_device(device)?;
     }
-    drop(stream);
-    let samples = buffer.lock().map(|guard| guard.clone()).unwrap_or_default();
+    capture.start()?;
+    let mut samples = Vec::with_capacity((RATE as f32 * seconds) as usize);
+    let target = (RATE as f32 * seconds) as usize;
+    let deadline = Instant::now() + Duration::from_secs_f32(seconds + 3.0);
+    while samples.len() < target && Instant::now() < deadline {
+        if let Some(frame) = capture.poll(Duration::from_millis(60)) {
+            samples.extend_from_slice(&frame.pcm);
+        }
+    }
+    let name = capture
+        .device()
+        .unwrap_or_else(|| "系统默认".to_string());
+    capture.stop();
+    drop(capture);
     if samples.is_empty() {
-        return Err("没有采集到任何样本（设备被占用或静音）".to_string());
+        return Err("没有采集到任何样本（设备被占用、静音或 SDK 未出帧）".to_string());
     }
-    Ok((config, samples))
+    Ok((name, samples))
 }
 
 fn analyze(samples: &[f32], rate: f32) -> Value {
@@ -317,8 +281,6 @@ fn spectrum_profile(samples: &[f32], rate: f32) -> (f32, f32, f32, f32) {
         return (0.0, 0.0, 0.0, 0.0);
     }
 
-    // 工频带用「不重叠」的区间统计：50/60 Hz 在 11.7 Hz 的分辨率下只差 1 个 bin，
-    // 逐频点各取 ±2 bin 会互相覆盖，算出来的占比会超过 1，必须按区间合并。
     let bands: [(f32, f32, &str); 4] = [
         (45.0, 65.0, "50/60"),
         (95.0, 125.0, "100/120"),
@@ -342,7 +304,6 @@ fn spectrum_profile(samples: &[f32], rate: f32) -> (f32, f32, f32, f32) {
         hum += energy;
         if energy > hum_peak_energy {
             hum_peak_energy = energy;
-            // 报频带内的真实峰值频点，而不是频带中点。
             hum_peak = peak_bin as f32 * bin_hz;
         }
     }
@@ -441,4 +402,3 @@ fn write_wav(path: &str, samples: &[f32], rate: u32) -> Result<(), String> {
     }
     file.write_all(&out).map_err(|error| error.to_string())
 }
-

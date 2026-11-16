@@ -66,31 +66,36 @@ Rust 侧可为 `build_snapshot`、`server_info_from_properties`、
 
 ### 2.6 语音质量
 
-已完成（分支 `feat/voice-quality-p0`）：Opus 调优、单次 VAD 门控 + hold/预缓冲、
-默认 AGC、按人自适应抖动缓冲、单/立体声正确解码、非 Opus 编码提示。
-第二轮：语音事件同步派发、16 位 packet id 排序/去重、丢包重复帧补偿、
-起播与 VAD 边界淡入淡出。
-第三轮（P1a）：可选原生播放引擎（cpal/WASAPI + libopus + 抖动缓冲/PLC/FEC）。
-（已在后续批次删除：缺少播放参考导致 AEC 不收敛，设备时钟漂移又会周期性欠载。）
-第四轮（P1b）：可选原生采集（cpal/WASAPI + SpeexDSP AEC/NS/AGC + Opus 编码），
-默认关闭，采集侧自带 VAD/PTT 门控与诊断；AEC 需要原生播放提供参考信号。
-由于开发机无法实测麦克风，P1b 仍按实验特性处理。
-第五轮（`feat/denoise-choice`）：降噪五选一（关闭 / 噪声门 / Chromium / SpeexDSP / RNNoise），
-前端 Worklet 与 Rust `MicDsp` 同序实现高通、门控、软限幅；自动灵敏度与底噪校准。
-第六轮（`feat/audio-reliability`）：回声参考改 FIFO（修复设备块长变化导致的错位）、
-发包移出 `Worker` 锁（消除与收包线程的锁序倒置）、设备错误重建输出流、
-任意采样率麦克风（线性重采样）、原生采集失败自动回退、混音软限幅。
-新增可自行运行的验证：`npm run audio:check`、`cargo test --lib`、
-`rayspeak.exe --mic-diag` / `--mic-scan`。
+播放侧（长期保留）：Opus 调优、按人自适应抖动缓冲、单/立体声正确解码、
+16 位 packet id 排序/去重、丢包重复帧补偿、起播与 VAD 边界淡入淡出、
+混音软限幅。播放只有 WebView 一条路径（解码/抖动缓冲/混音都在
+`useVoice.ts`），不要重新引入原生播放：没有播放参考信号，AEC 不收敛，
+设备时钟漂移还会周期性欠载。
+
+采集侧已完成重构（分支 `feat/audio-rewrite`，协议见 `TASK-audio-rewrite.md`）：
+
+- 单一 Rust 管线：`audio::{config,gate,encode,stats}` +
+  `audio/capture/{volc,webview}` + `audio/process/{noop,filters,dfn}`。
+  采集 → 处理链 → 门控 → Opus 编码 → `Client::send_voice` 全在 Rust 侧，
+  前端只保留播放与 WebView 采集的 AudioWorklet。
+- 主后端为火山 veRTC 内部采集（`shim/volc_audio.cc` + 延迟加载
+  `VolcEngineRTC.dll`），AI 降噪（AINS）在 SDK 内部按 `ans_mode` 生效；
+  回调只做 i16→f32 入 ringbuf，20ms 帧拆成 480 样本块供编码器。
+- WebView 采集作为回退（不可用时自动切换并在设置页提示），
+  降噪退化为高通 + 噪声门。
+- 已删除：`cpal` 设备采集、`aec-rs-sys`/SpeexDSP、`nnnoiseless`（RNNoise）、
+  线性重采样与 ±0.5% 时钟漂移伺服（48kHz/单声道由 SDK 负责）。
 
 仍待做（按收益排序）：
 
-- **真机听感验收**：AEC 收敛质量、NS 档位主观差异、外放/耳机与 PTT/VAD 的延迟手感。
-  本机自检能证明「设备可打开、回调节奏正常、DSP 数值正确」，但听感仍需人耳。
-- **WebView 链路的 RNNoise**：把 `nnnoiseless` 编成 WASM 进 Worklet，
-  让默认链路也能用神经网络降噪（目前仅原生采集可用）。
-- **AEC3 升级**：WebRTC APM 的 bundled 构建在本机 MSVC 工具链下不可用
-  （Meson 传 GCC 专用参数），后续可引入 clang/LLVM 构建链替换 SpeexDSP。
+- **S0 基线未录制**：重构前后的录音对比需要用户硬件参与，
+  仓库里没有基线 WAV；`--mic-diag` 目前只能产出重构后的样本。
+- **真机听感验收**：AINS 0–4 档主观差异、PTT/VAD 延迟手感、
+  切换后端时的爆音。数值自检证明不了听感。
+- **延迟/CPU 实测**：P95 端到端延迟与采集线程 CPU 尚未在真机测量。
+- **打包后资源路径**：NSIS 安装包的 `resources/volc` 定位已按 Tauri
+  resource dir 实现，但未在安装版本上验证。
+- **DeepFilterNet**：`process/dfn.rs` 只是占位，未接入模型。
 - **弱网**：按丢包率动态调码率与 FEC；音乐模式更高码率立体声。
 - **兼容性**：解码 Speex/CELT（codec 0–3），覆盖使用旧编码的成员。
 

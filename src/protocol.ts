@@ -121,8 +121,9 @@ export interface NativeAudioClientConfig {
   muted: boolean
 }
 
-export interface NativeAudioConfig {
+export interface AudioConfig {
   micEnabled: boolean
+  captureBackend: 'volc' | 'webview'
   inputDevice: string | null
   inputVolume: number
   inputMuted: boolean
@@ -133,10 +134,10 @@ export interface NativeAudioConfig {
   bitrate: number
   frameSize: number
   stereo: boolean
-  noiseSuppressor: 'off' | 'gate' | 'chromium' | 'speex' | 'rnnoise'
+  noiseSuppressor: 'off' | 'gate' | 'chromium'
   highPass: boolean
   gateDepth: number
-  autoGain: boolean
+  ansMode: number
 }
 
 export interface NativeAudioClientStats {
@@ -146,7 +147,7 @@ export interface NativeAudioClientStats {
   concealed: number
 }
 
-export interface NativeAudioStats {
+export interface AudioStats {
   micActive: boolean
   micDevice: string | null
   micRate: number
@@ -154,6 +155,28 @@ export interface NativeAudioStats {
   micGate: boolean
   micFrames: number
   micOverruns: number
+  backend: 'volc' | 'webview' | ''
+  ansMode: number
+}
+
+export interface AudioDeviceDto {
+  id: string
+  name: string
+  isDefault: boolean
+}
+
+export interface VolcStatusDto {
+  compiled: boolean
+  dllLoaded: boolean
+  appId: boolean
+  error: string | null
+}
+
+export interface AudioStatusDto {
+  backend: 'volc' | 'webview' | ''
+  fallback: boolean
+  error: string | null
+  volc: VolcStatusDto
 }
 
 export interface ShareNetworkInfoDto {
@@ -297,11 +320,13 @@ export const protocol = {
   uploadAvatar: (data: string) => invoke<string>('upload_avatar', { data }),
   deleteAvatar: () => invoke<void>('delete_avatar'),
   setVoiceEnabled: (enabled: boolean) => invoke<void>('set_voice_enabled', { enabled }),
-  applyNativeAudio: (config: NativeAudioConfig) =>
-    invoke<void>('apply_native_audio', { config }),
-  listNativeAudioInputs: () => invoke<string[]>('list_native_audio_inputs'),
-  setNativePtt: (active: boolean) => invoke<void>('set_native_ptt', { active }),
-  nativeAudioStats: () => invoke<NativeAudioStats>('native_audio_stats'),
+  applyAudioConfig: (config: AudioConfig) =>
+    invoke<void>('apply_audio_config', { config }),
+  audioListDevices: () => invoke<AudioDeviceDto[]>('audio_list_devices'),
+  audioStatus: () => invoke<AudioStatusDto>('audio_status'),
+  audioSetPtt: (active: boolean) => invoke<void>('audio_set_ptt', { active }),
+  audioStats: () => invoke<AudioStats>('audio_stats'),
+  audioPushFrame: (data: string) => invoke<void>('audio_push_frame', { data }),
   probeMicDevices: () => invoke<string>('probe_mic_devices'),
   sendVoiceData: (data: string, codec: number) =>
     invoke<void>('send_voice_data', { data, codec }),

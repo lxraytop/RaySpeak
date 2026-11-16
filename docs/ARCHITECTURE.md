@@ -29,7 +29,7 @@
 - `permissions`：当前身份权限缓存
 - `resolved_host`：SRV 解析出的文件传输主机（仅内部）
 - `pending_deep_link`：冷启动深链，等待前端取走
-- `audio: Mutex<Option<Arc<AudioEngine>>>`：可选原生播放引擎
+- `audio: Mutex<Option<Arc<AudioService>>>`：采集/处理/编码/发包服务（见「语音」）
 
 ### 非 Send future
 
@@ -74,7 +74,9 @@ Rust/前端都**不得**再按 `ChannelDto.order` 数值排序。
 - 信息：`get_client_details`、`get_my_permissions`、`get_server_info`、`get_stats`
 - 图标/头像：`fetch_channel_icon`、`fetch_client_avatar`、`upload_avatar`、`delete_avatar`
 - 文件：`list_files`、`upload_file`、`download_file`、`delete_file`
-- 语音：`set_voice_enabled`、`send_voice_data`、`set_audio_state`
+- 语音：`set_voice_enabled`、`send_voice_data`、`set_audio_state`、
+  `apply_audio_config`、`audio_list_devices`、`audio_status`、`audio_set_ptt`、
+  `audio_stats`、`audio_push_frame`
 - 应用：`get_app_info`、`open_data_dir`、`take_deep_link`、`send_plugin_command_backend`
 
 ### 图标与头像
@@ -201,51 +203,53 @@ ServerQuery 会话。真正的开关是 `channelsubscribeall`：连接成功后 
 
 ### 语音
 
-`useVoice.ts`（默认播放路径）：
+音频在 0.4 起是「Rust 采集服务 + 前端播放」的单链路结构。前端不再编码、不做门控；
+`useVoice.ts` 只负责播放与 WebView 回退采集的 PCM 转发。
 
-- 采集：`getUserMedia` → AudioWorklet 20ms 分帧 → 高通/噪声门/软限幅 → VAD 门控/预缓冲
-- 降噪：`noiseSuppressor` 五选一（off / gate / chromium / speex / rnnoise）。
-  WebView 链路只有 Chromium 谱减与自研噪声门，SpeexDSP 与 RNNoise 需要原生采集；
-  `effectiveNoiseSuppressor()` 负责降级，设置页会标注实际生效的方式
-- 门控：三种输入模式（`vad` / `ptt` / `open`）。`vad` 下灵敏度可自动
-  （按环境底噪 min-tracker 上浮 9 dB，校准值存 `noiseFloorDb`）或手动；
-  保持时长 `voiceHoldMs` 由设置下发，起停各 12 ms 淡入淡出
-- 编码：WebCodecs Opus → base64 → `send_voice_data`
-- 接收：`ts://voice` → 按 `packetId` 重排/去重 → 每用户独立解码器 → 自适应抖动缓冲 → 独立音量
-- 电平：采集帧通过 `rayspeak:level` 广播 `{ level, db, floorDb, thresholdDb }`，
-  设置页据此绘制与真实链路一致的电平条（未连接时退回本地测试采集）
-- 说话态由收包时间推导；本地静音/闭麦通过 `set_audio_state` 同步
-- 屏幕共享仅本地预览（TS3 协议不传视频）
+```
+Capture(volc | webview) ─► ProcessorChain ─► VoiceGate ─► Encoder ─► Client::send_voice
+        ▲                        │              │
+        │                        └ 高通/噪声门  └ VAD / PTT / hold / preroll
+        └ audio_push_frame（仅 webview 回退，前端 AudioWorklet 注入 PCM）
+```
 
-`src-tauri/src/audio.rs`（设置 → 麦克风 → 原生采集，实验性、默认关闭）：
+`src-tauri/src/audio/`：
 
-> 播放只有一条路径：前端 WebView2 + WebCodecs。早先的 WASAPI 原生播放
-> （`nativeAudio` / 原生输出设备 / 播放管线卡片）已经整体移除，原因见本节末尾。
+| 文件 | 作用 |
+|---|---|
+| `mod.rs` | `AudioService`：单后台线程、命令通道、`ts://mic-activity` / `ts://audio-backend` |
+| `config.rs` | `AudioConfig`（camelCase，整体下发，不做增量补丁） |
+| `capture/mod.rs` | `Capture` trait、`Frame`（48 kHz / 单声道 / f32 / 20 ms） |
+| `capture/volc.rs` | 火山 veRTC 内部采集，经 `audio_volc.rs` + `shim/volc_audio.cc` 调用 SDK |
+| `capture/webview.rs` | 回退链路：PCM 由前端 IPC 注入，同样的 `poll` 语义 |
+| `process/` | `Processor` 链：`HighPass`、`NoiseGate`（仅 webview）、`Noop`、DFN 插槽 |
+| `gate.rs` | `VoiceGate`：vad / ptt / open、保持时长、开闸前预录、起停淡入淡出 |
+| `encode.rs` | `audiopus` 编码（10/20/40/60 ms，音乐模式立体声与 codec 5） |
+| `stats.rs` | `AudioStats`（保留旧字段语义）+ `AudioStatus` |
 
-- `cpal` 输入流按设备支持的采样率采集（`pick_input_config` 优先 48 kHz，
-  其次 44.1 kHz，最后取范围上限），Rust 内用线性插值 `resample_into`
-  统一拉回 48 kHz 单声道，10 ms 一帧进入音频线程。
-- 重采样步进带伺服：`trim = clamp((occupancy - target) / target * 0.05, ±0.005)`，
-  用 ±0.5% 的速率微调吸收设备时钟漂移。**不要改成整块丢样本**，波形断裂
-  会被听成「咔哒 / 电流声」。
-- `SpeexApm`（`aec-rs-sys`）只做 NS/AGC——原生采集没有播放参考信号，
-  启用 AEC 只会把近端人声也削弱。
-- 后处理链 `MicDsp` 与前端 Worklet 同序：80 Hz 高通 → RNNoise（可选）→
-  **电平测量** → 噪声门（可选）→ 软限幅。RNNoise 用 `nnnoiseless`，480 帧、
-  ±32768 标定；切换降噪方式时重建状态并丢弃首帧伪影。
-- VAD/PTT/常开门控、`voiceHoldMs` 保持、预滚与起止淡入淡出都在 Rust 内完成，
-  随后用 `audiopus::Encoder` 编码并直接调用 `Client::send_voice`，不经过前端。
-- 锁序：编码只把包压进 `pending_send`，由 tick 线程在 `Worker` 锁外发送，
-  避免与收包线程形成 `core → worker` 的反向嵌套。
-- 前端只负责下发配置与 PTT 状态（`set_native_ptt`）；开启原生采集后
-  `useVoice` 不再调用 `getUserMedia`，避免双路采集与回声。
-- 诊断通过 `native_audio_stats` 的 `mic*` 字段暴露（设备、电平、发送门、
-  已发送帧、输入溢出），设置页仅在原生采集开启时显示该卡片。
+- **火山链路（默认）**：`veRTC` 自己管理设备与 3A，`setAnsMode(0..4)` 控制降噪，
+  3 = AINS（`common_ainr.model` + `crn.model`，与 NN 同族）。消息回调只把 i16 转成
+  f32 压进 lock-free ringbuf，Rust 侧 20 ms 取一帧。
+- **回退链路**：火山启动失败（SDK 缺失、AppId 缺失、设备被独占）时自动切到
+  `webview`，前端 `getUserMedia` + AudioWorklet 切 960 样本一帧，
+  `audio_push_frame` 把 f32（小端，base64）交给 Rust；门控/编码/发包与火山完全一致。
+  `ts://audio-backend` 携带 `{ backend, fallback, error }`，前端据此开麦或提示。
+- **门控**：`vad` 阈值由前端按「自动/手动」算好后下发；`hold` 内保持开闸；
+  关闸帧做 10 ms 淡出，开闸时把最多 `preroll_ms` 的预录拼进首帧。
+- **设备**：veRTC 设备 ID 存在 `nativeInput`，与浏览器 `deviceId`（`inputDevice`）
+  在选择时同时绑定，回退时仍用同一支麦克风。
+- **诊断**：`ts://mic-activity` 驱动说话绿圈与设置页电平条；`audio_stats` 暴露
+  `micActive / micDevice / micRate / micLevelDb / micGate / micFrames / micOverruns /
+  backend / ansMode`。`--mic-diag` / `--mic-scan` 同样走 veRTC 采集。
+- **播放**：只有 WebView 一条路径（Chromium 音频栈 + WebCodecs Opus）；接收侧按
+  `packetId` 重排、丢包用上一帧衰减掩盖、每用户独立解码器与增益。
 
-**为什么删掉原生播放**：它需要 WASAPI 输出回调与麦克风共享参考信号（`EchoRef`
-FIFO），而设备块长 240/480/960 不固定，参考与采集极易错位，AEC 不收敛；
-同时设备时钟与系统定时器不同步会周期性欠载。现在解码/抖动/混音全部回到
-WebView，由 Chromium 的 AEC 统一处理。
+> SDK 以 `LOAD_WITH_ALTERED_SEARCH_PATH` 从 `resources/volc` 加载，并延迟绑定
+> `VolcEngineRTC.dll`；重命名 DLL 后进程仍能启动并自动回退浏览器采集。
+
+**为什么删掉 cpal / SpeexDSP / RNNoise**：AI 降噪只作用于 veRTC 自己的采集器
+（外部推帧时 AI 档输出数字静音），保留 cpal 等于保留一条拿不到 AI 降噪的死路；
+三套采集还带来三倍设备管理与时钟漂移问题。现在只有 veRTC 与浏览器两级回退。
 
 ### 屏幕共享（独立页面）
 

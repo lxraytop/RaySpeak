@@ -2,7 +2,7 @@
 // Visual Studio Build Tools ships CMake, but not on PATH; locate it via vswhere.
 
 import { execFileSync, spawn } from 'node:child_process'
-import { existsSync } from 'node:fs'
+import { existsSync, readdirSync } from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 
@@ -57,28 +57,44 @@ const cmake = findCmake()
 if (cmake) env.CMAKE = cmake
 else console.warn('[rayspeak] CMake not found; native audio may fail to build')
 
-// SpeexDSP bindings (aec-rs-sys) run bindgen at build time. pip's libclang
-// wheel keeps libclang.dll outside PATH, so point bindgen at it explicitly.
-function findLibclang() {
-  const candidates = [process.env.LIBCLANG_PATH]
-  const roaming = process.env.APPDATA
-  if (roaming) {
-    for (const version of ['Python310', 'Python311', 'Python312', 'Python313']) {
-      candidates.push(
-        path.join(roaming, 'Python', version, 'site-packages', 'clang', 'native'),
-      )
+// tauri-build 需要 rc.exe（资源编译），cc 需要 cl.exe（volc shim）。
+// 普通 PowerShell/CMD 里这两者都不在 PATH，这里用安装目录补齐。
+function findWindowsToolchainBins() {
+  const bins = []
+  const kits = 'C:/Program Files (x86)/Windows Kits/10/bin'
+  if (existsSync(kits)) {
+    const versions = readdirSync(kits).sort()
+    const latest = versions[versions.length - 1]
+    if (latest) bins.push(path.join(kits, latest, 'x64'))
+  }
+  const vswhere =
+    'C:/Program Files (x86)/Microsoft Visual Studio/Installer/vswhere.exe'
+  if (existsSync(vswhere)) {
+    try {
+      const vsRoot = execFileSync(
+        vswhere,
+        ['-latest', '-products', '*', '-property', 'installationPath'],
+        { encoding: 'utf8' },
+      ).trim()
+      const tools = path.join(vsRoot, 'VC/Tools/MSVC')
+      if (vsRoot && existsSync(tools)) {
+        const versions = readdirSync(tools).sort()
+        const latest = versions[versions.length - 1]
+        if (latest) bins.push(path.join(tools, latest, 'bin/HostX64/x64'))
+      }
+    } catch {
+      /* vswhere unavailable */
     }
   }
-  return candidates.find(
-    (candidate) => candidate && existsSync(path.join(candidate, 'libclang.dll')),
-  )
+  return bins.filter((bin) => existsSync(bin))
 }
-const libclang = findLibclang()
-if (libclang) env.LIBCLANG_PATH = libclang
-else
-  console.warn(
-    '[rayspeak] libclang not found; native mic may fail to build (pip install libclang)',
-  )
+
+const toolchainBins = findWindowsToolchainBins()
+if (toolchainBins.length) {
+  env.PATH = [...toolchainBins, env.PATH ?? ''].join(';')
+} else {
+  console.warn('[rayspeak] MSVC/Windows SDK bin not found; audio shim may fail to build')
+}
 
 const cli = path.join(root, 'node_modules', '@tauri-apps', 'cli', 'tauri.js')
 const child = spawn(process.execPath, [cli, ...process.argv.slice(2)], {

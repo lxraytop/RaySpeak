@@ -53,7 +53,6 @@ import {
   audioProfilePatch,
   captureAudioProfile,
   defaultSettings,
-  effectiveNoiseSuppressor,
   effectiveVadThreshold,
   ensureProfiles,
   isDark,
@@ -300,9 +299,10 @@ export default function App() {
   const [unread, setUnread] = useState<Record<string, number>>({})
   const [refreshing, setRefreshing] = useState(false)
   const [pttHeld, setPttHeld] = useState(false)
-  // 原生采集失败后本次会话退回浏览器采集；开关或设备变化时重新尝试。
-  const [nativeMicDown, setNativeMicDown] = useState(false)
-  // 设置页在本地测试/校准/设备检测时会自己打开麦克风，这里先让原生采集释放设备。
+  // 火山采集失败后本次会话退回浏览器采集；切换后端/设备时重新尝试。
+  const [audioFallback, setAudioFallback] = useState(false)
+  const [nativeLabels, setNativeLabels] = useState<Record<string, string>>({})
+  // 设置页在本地测试/校准/设备检测时会自己打开麦克风，这里先让后端采集释放设备。
   const [nativeTestHold, setNativeTestHold] = useState(false)
   const connectedRef = useRef(connected)
   connectedRef.current = connected
@@ -2131,43 +2131,52 @@ export default function App() {
     })
   }, [])
 
-  // 原生采集失败过一次后，切换开关或输入设备时重新尝试。
+  // 采集后端：用户显式选择 webview，或火山链路失败回退。
   useEffect(() => {
-    setNativeMicDown(false)
-  }, [settings.nativeMic, settings.inputDevice, settings.nativeInput])
-  const nativeMicActive = settings.nativeMic && !nativeMicDown
+    setAudioFallback(false)
+  }, [settings.captureBackend, settings.nativeInput])
+  const captureBackend: 'volc' | 'webview' =
+    settings.captureBackend === 'webview' || audioFallback ? 'webview' : 'volc'
+
+  // 设备名只用于展示：veRTC 的设备 ID 不可读，按当前设备列表映射。
+  useEffect(() => {
+    if (!isTauri || settings.captureBackend !== 'volc') return
+    let disposed = false
+    const pull = () => {
+      void protocol
+        .audioListDevices()
+        .then((list) => {
+          if (disposed || !Array.isArray(list)) return
+          const map: Record<string, string> = {}
+          for (const device of list) map[device.id] = device.name
+          setNativeLabels(map)
+        })
+        .catch(() => {})
+    }
+    pull()
+    return () => {
+      disposed = true
+    }
+  }, [settings.captureBackend, settings.nativeInput, connected])
 
   const audioConfig = {
-    inputDevice: settings.inputDevice,    outputDevice: settings.outputDevice,
-    inputVolume: settings.inputVolume,
+    inputDevice: settings.inputDevice,
+    outputDevice: settings.outputDevice,
     outputVolume: settings.outputVolume,
     echoCancel: settings.echoCancel,
-    noiseSuppressor: effectiveNoiseSuppressor(settings),
-    highPass: settings.highPass,
-    gateDepth: settings.gateDepth,
+    // WebView 链路只有 Chromium 内置与噪声门；火山链路用 ANS 档位。
+    noiseSuppressor: settings.noiseSuppressor,
     autoGain: settings.autoGain,
-    inputMode: settings.inputMode,
-    inputSensitivity: settings.inputSensitivity,
-    noiseFloorDb: settings.noiseFloorDb,
-    voiceHoldMs: settings.voiceHoldMs,
-    vadThreshold: settings.vadThreshold,
-    pttHeld,
-    musicMode: settings.musicMode,
-    bitrate: settings.bitrate,
-    frameSize: settings.frameSize,
-    stereo: settings.musicMode,
     jitterBuffer: settings.jitterBuffer,
     latencyMode: settings.latencyMode,
-    nativeMic: nativeMicActive,
   }
   const captureKey = [
+    captureBackend,
     settings.inputDevice,
     settings.echoCancel,
     settings.noiseSuppressor,
     settings.autoGain,
-    settings.frameSize,
     settings.musicMode,
-    nativeMicActive,
   ].join('|')
 
   const voiceClients = useMemo(
@@ -2185,15 +2194,11 @@ export default function App() {
     if (!isTauri) return
     const timer = window.setTimeout(() => {
       void protocol
-        .applyNativeAudio({
-          // 原生采集按 cpal 设备名选择：选择设备时已把名字存进 nativeInput，
-          // 旧配置没有该字段时回退到浏览器 label。
-          micEnabled: connected && !demoMode && nativeMicActive && !nativeTestHold,
-          // 优先用选择设备时同步保存的 cpal 名字；旧配置回退到浏览器 label 映射。
-          inputDevice:
-            settings.nativeInput ||
-            (settings.inputDevice ? deviceLabels[settings.inputDevice] : '') ||
-            null,
+        .applyAudioConfig({
+          micEnabled: connected && !demoMode && !nativeTestHold,
+          captureBackend: settings.captureBackend,
+          // veRTC 只认自己的设备 ID；选择设备时已同步写进 nativeInput。
+          inputDevice: settings.nativeInput || null,
           inputVolume: Math.max(0, Math.min(2, settings.inputVolume / 100)),
           inputMuted: muted,
           inputMode: settings.inputMode,
@@ -2203,10 +2208,10 @@ export default function App() {
           bitrate: settings.bitrate,
           frameSize: settings.frameSize,
           stereo: settings.musicMode,
-          noiseSuppressor: effectiveNoiseSuppressor(settings),
+          noiseSuppressor: settings.noiseSuppressor,
           highPass: settings.highPass,
           gateDepth: settings.gateDepth,
-          autoGain: settings.autoGain,
+          ansMode: settings.ansMode,
         })
         .catch(() => {})
     }, 120)
@@ -2214,10 +2219,9 @@ export default function App() {
   }, [
     connected,
     demoMode,
-    nativeMicActive,
     nativeTestHold,
-    deviceLabels,
-    settings.inputDevice,
+    muted,
+    settings.captureBackend,
     settings.nativeInput,
     settings.inputVolume,
     settings.inputMode,
@@ -2231,29 +2235,27 @@ export default function App() {
     settings.noiseSuppressor,
     settings.highPass,
     settings.gateDepth,
-    settings.autoGain,
-    muted,
+    settings.ansMode,
   ])
 
   useEffect(() => {
     if (!isTauri) return
-    void protocol.setNativePtt(pttHeld).catch(() => {})
-  }, [pttHeld, settings.nativeMic])
+    void protocol.audioSetPtt(pttHeld).catch(() => {})
+  }, [pttHeld, captureBackend])
 
   useEffect(() => {
     if (!isTauri) return
     let off: (() => void) | undefined
     let disposed = false
-    void listenEvent<{ mic?: boolean; error?: string | null }>(
-      'ts://audio-engine',
+    void listenEvent<{ backend: 'volc' | 'webview'; fallback: boolean; error?: string | null }>(
+      'ts://audio-backend',
       (event) => {
-        if (!event.error || !event.mic) return
-        // 原生采集打不开（设备非 48k/被独占/权限）：本次会话退回浏览器采集，
-        // 否则前端完全不采集，表现就是「全静音」。
-        setNativeMicDown(true)
-        if (audioMicNotice.current) return
-        audioMicNotice.current = true
-        notify(`原生麦克风不可用，已回退浏览器采集：${event.error}`)
+        const down = event.backend === 'webview' && event.fallback
+        setAudioFallback(down)
+        if (down && event.error && !audioMicNotice.current) {
+          audioMicNotice.current = true
+          notify(`火山采集不可用，已回退浏览器采集：${event.error}`)
+        }
       },
     ).then((remove) => {
       if (disposed) remove()
@@ -2270,7 +2272,7 @@ export default function App() {
     let off: (() => void) | undefined
     let disposed = false
     void listenEvent<{ talking: boolean }>('ts://mic-activity', (event) => {
-      if (settings.nativeMic) markSelfTalking(event.talking)
+      markSelfTalking(event.talking)
     }).then((remove) => {
       if (disposed) remove()
       else off = remove
@@ -2279,7 +2281,7 @@ export default function App() {
       disposed = true
       off?.()
     }
-  }, [markSelfTalking, settings.nativeMic])
+  }, [markSelfTalking])
 
   useEffect(() => {
     if (!isTauri) return
@@ -2300,13 +2302,13 @@ export default function App() {
 
   useVoice({
     enabled: connected && !demoMode,
+    backend: captureBackend,
     muted,
     deafened,
     clients: voiceClients,
     audio: audioConfig,
     captureKey,
     onTalking: markRemoteTalking,
-    onSelfTalking: markSelfTalking,
     onAudioError: (message) => {
       if (audioErrorShown.current) return
       audioErrorShown.current = true
@@ -2963,9 +2965,13 @@ export default function App() {
                 deafened={deafened}
                 connected={connected}
                 deviceName={
-                  settings.inputDevice
-                    ? deviceLabels[settings.inputDevice] || '已选麦克风'
-                    : '系统默认麦克风'
+                  captureBackend === 'volc'
+                    ? settings.nativeInput
+                      ? nativeLabels[settings.nativeInput] || '已选麦克风'
+                      : '系统默认麦克风'
+                    : settings.inputDevice
+                      ? deviceLabels[settings.inputDevice] || '已选麦克风'
+                      : '系统默认麦克风'
                 }
                 inputVolume={settings.inputVolume}
                 codecLabel={`${settings.musicMode ? 'Opus Music' : 'Opus'} · ${

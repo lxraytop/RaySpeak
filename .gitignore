@@ -35,3 +35,7 @@ src-tauri/gen/schemas
 
 # EasyTier 内核二进制（npm run easytier:fetch 生成，不入库）
 src-tauri/resources/easytier/
+
+# 火山 veRTC SDK：运行库/模型与编译期头文件（npm run volc:fetch 生成，不入库）
+src-tauri/resources/volc/
+src-tauri/volc-sdk/

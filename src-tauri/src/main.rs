@@ -17,6 +17,11 @@ fn main() {
         let token = args.get(index + 2).cloned().unwrap_or_default();
         std::process::exit(rayspeak_lib::share_helper_main(port, &token));
     }
+    // 火山采集可用性：SDK/DLL/AppId 三件事分别排查。
+    if std::env::args().any(|arg| arg == "--audio-status") {
+        println!("{}", rayspeak_lib::audio_status_report());
+        return;
+    }
     // 现场排障入口：逐个探测输入设备是否有信号。
     if std::env::args().any(|arg| arg == "--mic-scan") {
         let report = rayspeak_lib::mic_scan();

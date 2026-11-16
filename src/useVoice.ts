@@ -1,8 +1,12 @@
 import { useEffect, useRef } from 'react'
 import type { Client } from './types'
 import { protocol, type VoiceEvent } from './protocol'
-import { autoVadThreshold } from './settings'
 import { CAPTURE_PROCESSOR, CAPTURE_WORKLET_SOURCE } from './audio/captureWorklet'
+
+// 前端只负责两件事：
+//   1. WebView 回退采集：把 AudioWorklet 的 PCM 原样交给 Rust（门控/编码/发包在后端）；
+//   2. 播放：Opus 解码、抖动缓冲、混音与音量。
+// 火山 veRTC 链路不在这里采集，麦克风由后端独占。
 
 function bytesToBase64(bytes: Uint8Array) {
   let binary = ''
@@ -20,62 +24,28 @@ function base64ToBytes(text: string) {
   return bytes
 }
 
-
-
 export interface VoiceAudioConfig {
   inputDevice: string
   outputDevice: string
-  inputVolume: number
   outputVolume: number
   echoCancel: boolean
-  noiseSuppressor: 'off' | 'gate' | 'chromium' | 'speex' | 'rnnoise'
-  highPass: boolean
-  gateDepth: number
+  noiseSuppressor: 'off' | 'gate' | 'chromium'
   autoGain: boolean
-  inputMode: 'vad' | 'ptt' | 'open'
-  inputSensitivity: 'auto' | 'manual'
-  noiseFloorDb: number
-  voiceHoldMs: number
-  vadThreshold: number
-  pttHeld: boolean
-  musicMode: boolean
-  bitrate: number
-  frameSize: number
-  stereo: boolean
   jitterBuffer: number
   latencyMode: 'low' | 'balanced' | 'stable'
-  nativeMic: boolean
 }
-
-interface OpusEncoderOptions {
-  signal?: 'auto' | 'voice' | 'music'
-  application?: 'voip' | 'audio' | 'lowdelay'
-  frameDuration?: number
-  complexity?: number
-  packetlossperc?: number
-  useinbandfec?: boolean
-  usedtx?: boolean
-}
-
-type RayAudioEncoderConfig = AudioEncoderConfig & { opus?: OpusEncoderOptions }
 
 interface Options {
   enabled: boolean
+  /** 实际生效的采集后端；webview 时前端才打开麦克风 */
+  backend: 'volc' | 'webview'
   muted: boolean
   deafened: boolean
   clients: Client[]
   audio: VoiceAudioConfig
   captureKey: string
   onTalking: (clid: number, talking: boolean) => void
-  onSelfTalking: (talking: boolean) => void
   onAudioError?: (message: string) => void
-}
-
-interface CapturedFrame {
-  frame: ArrayBuffer
-  frames: number
-  channels: number
-  timestamp: number
 }
 
 interface PendingSource {
@@ -115,33 +85,10 @@ interface PlaybackEnvelope {
 
 const OPUS_VOICE_CODEC = 4
 const OPUS_MUSIC_CODEC = 5
-const MIN_HOLD_US = 100_000
-const MAX_PREROLL_MS = 120
 const PACKET_ID_MASK = 0xffff
 const MAX_BUFFERED_PACKETS = 32
-
-function levelToDb(level: number) {
-  return 20 * Math.log10(Math.max(level, 1e-6))
-}
-
-/**
- * WebView 链路能做的降噪只有 Chromium 内置与噪声门；
- * 选中需要原生采集的降噪器时退回噪声门，避免「选了却没效果」。
- */
-function webviewSuppressor(suppressor: VoiceAudioConfig['noiseSuppressor']) {
-  return suppressor === 'speex' || suppressor === 'rnnoise' ? 'gate' : suppressor
-}
-
-/**
- * 环境底噪跟踪：下降快、回升慢的 min-tracker。说话期间只允许底噪下降，
- * 否则人声会把底噪抬高，自动阈值随后一路爬升，最后听不到自己说话。
- */
-function nextNoiseFloor(floor: number, db: number, gateOpen: boolean) {
-  if (!Number.isFinite(db) || db < -89) return floor
-  if (gateOpen) return db < floor ? floor + (db - floor) * 0.002 : floor
-  return db < floor ? floor + (db - floor) * 0.3 : floor + (db - floor) * 0.002
-}
-
+/** 回退链路固定 20 ms 一帧：50 次 IPC/s，后端的缓冲会吸收抖动 */
+const WEBVIEW_FRAME_SAMPLES = 960
 
 function packetIdDiff(a: number, b: number) {
   return (((a - b + 0x8000) & PACKET_ID_MASK) - 0x8000)
@@ -155,46 +102,6 @@ function isOpusCodec(codec: number) {
   return codec === OPUS_VOICE_CODEC || codec === OPUS_MUSIC_CODEC
 }
 
-function encoderConfig(audio: VoiceAudioConfig): RayAudioEncoderConfig {
-  const channels = audio.stereo || audio.musicMode ? 2 : 1
-  return {
-    codec: 'opus',
-    sampleRate: 48000,
-    numberOfChannels: channels,
-    bitrate: Math.max(8000, Math.round(audio.bitrate * 1000)),
-    opus: {
-      signal: audio.musicMode ? 'music' : 'voice',
-      application: audio.musicMode ? 'audio' : 'voip',
-      frameDuration: Math.max(2500, Math.round(audio.frameSize * 1000)),
-      complexity: 10,
-      packetlossperc: 5,
-      useinbandfec: true,
-      usedtx: false,
-    },
-  }
-}
-
-// 旧版 WebView2 可能不认 opus 调优参数，失败时退回最小配置。
-function configureEncoder(encoder: AudioEncoder, audio: VoiceAudioConfig) {
-  const full = encoderConfig(audio)
-  try {
-    encoder.configure(full)
-    return true
-  } catch {
-    try {
-      encoder.configure({
-        codec: full.codec,
-        sampleRate: full.sampleRate,
-        numberOfChannels: full.numberOfChannels,
-        bitrate: full.bitrate,
-      })
-      return true
-    } catch {
-      return false
-    }
-  }
-}
-
 function playbackTarget(audio: VoiceAudioConfig, jitterMs: number) {
   const mode = audio.latencyMode === 'low' ? 0.6 : audio.latencyMode === 'stable' ? 1.6 : 1
   const base = Math.max(20, audio.jitterBuffer) * mode
@@ -204,38 +111,26 @@ function playbackTarget(audio: VoiceAudioConfig, jitterMs: number) {
 
 export function useVoice({
   enabled,
-  muted,
+  backend,
   deafened,
   clients,
   audio,
   captureKey,
   onTalking,
-  onSelfTalking,
   onAudioError,
 }: Options) {
   const audioRef = useRef(audio)
   audioRef.current = audio
-  const mutedRef = useRef(muted)
-  mutedRef.current = muted
   const deafenedRef = useRef(deafened)
   deafenedRef.current = deafened
   const gainsRef = useRef(new Map<number, GainNode>())
   const streamRef = useRef<MediaStream | null>(null)
   const contextRef = useRef<AudioContext | null>(null)
   const masterRef = useRef<GainNode | null>(null)
-  const captureGainRef = useRef<GainNode | null>(null)
-  const encoderRef = useRef<AudioEncoder | null>(null)
   const receiversRef = useRef(new Map<number, Receiver>())
-  const prerollRef = useRef<CapturedFrame[]>([])
-  const gateUntilRef = useRef(0)
-  const wasOpenRef = useRef(false)
   const unsupportedCodecRef = useRef(false)
-  const lastLevelRef = useRef(0)
-  const noiseFloorRef = useRef(-60)
-  const paramsSignatureRef = useRef('')
   const lastVoiceRef = useRef(new Map<number, number>())
   const talkingRef = useRef(new Set<number>())
-  const selfTimerRef = useRef<number | undefined>(undefined)
 
   useEffect(() => {
     const context = contextRef.current
@@ -265,37 +160,18 @@ export function useVoice({
   }, [audio.outputDevice])
 
   useEffect(() => {
-    const context = contextRef.current
-    const gain = captureGainRef.current
-    if (!context || !gain) return
-    gain.gain.setTargetAtTime(
-      Math.max(0, Math.min(2, audio.inputVolume / 100)),
-      context.currentTime,
-      0.03,
-    )
-  }, [audio.inputVolume])
-
-  useEffect(() => {
-    const encoder = encoderRef.current
-    if (!encoder || encoder.state !== 'configured') return
-    configureEncoder(encoder, audioRef.current)
-  }, [audio.bitrate, audio.stereo, audio.musicMode])
-
-  useEffect(() => {
     if (!enabled) return
     let disposed = false
     let decoderTimer: number | undefined
     let context: AudioContext | null = null
     let captureNode: AudioWorkletNode | null = null
     const config = audioRef.current
-    const sendCodec = config.musicMode ? OPUS_MUSIC_CODEC : OPUS_VOICE_CODEC
 
     let handleDecoded: (receiver: Receiver, audioData: AudioData, ctx: AudioContext) => void
 
     const teardown = () => {
       disposed = true
       if (decoderTimer) window.clearInterval(decoderTimer)
-      if (selfTimerRef.current) window.clearTimeout(selfTimerRef.current)
       captureNode?.port.close()
       streamRef.current?.getTracks().forEach((track) => track.stop())
       streamRef.current = null
@@ -318,24 +194,16 @@ export function useVoice({
       gainsRef.current.clear()
       lastVoiceRef.current.clear()
       talkingRef.current.clear()
-      prerollRef.current = []
-      wasOpenRef.current = false
-      gateUntilRef.current = 0
-      paramsSignatureRef.current = ''
-      encoderRef.current = null
       masterRef.current = null
-      captureGainRef.current = null
       if (context) void context.close()
       contextRef.current = null
       void protocol.setVoiceEnabled(false).catch(() => {})
-      onSelfTalking(false)
     }
 
     const requestMic = async () => {
       const base: MediaTrackConstraints = {
-        channelCount: config.stereo || config.musicMode ? 2 : 1,
+        channelCount: 1,
         echoCancellation: config.echoCancel,
-        // 只有选中「智能降噪」时才让 Chromium 介入；噪声门与原生降噪器自己处理频谱。
         noiseSuppression: config.noiseSuppressor === 'chromium',
         autoGainControl: config.autoGain,
       }
@@ -352,10 +220,45 @@ export function useVoice({
       return navigator.mediaDevices.getUserMedia({ audio: base, video: false })
     }
 
+    // WebView 回退：只把 PCM 交给后端，降噪/门控/编码全部在 Rust 侧统一处理。
+    const openCapture = async () => {
+      const stream = await requestMic()
+      if (disposed || !context) {
+        stream.getTracks().forEach((track) => track.stop())
+        return
+      }
+      streamRef.current = stream
+      const moduleUrl = URL.createObjectURL(
+        new Blob([CAPTURE_WORKLET_SOURCE], { type: 'application/javascript' }),
+      )
+      await context.audioWorklet.addModule(moduleUrl)
+      URL.revokeObjectURL(moduleUrl)
+      const source = context.createMediaStreamSource(stream)
+      captureNode = new AudioWorkletNode(context, CAPTURE_PROCESSOR, {
+        processorOptions: {
+          frameSize: WEBVIEW_FRAME_SAMPLES,
+          channels: 1,
+          // 处理链在 Rust 侧（高通/噪声门），这里只做采样切片。
+          highPass: false,
+          gateEnabled: false,
+        },
+      })
+      const silentSink = context.createGain()
+      silentSink.gain.value = 0
+      source.connect(captureNode)
+      captureNode.connect(silentSink)
+      silentSink.connect(context.destination)
+      captureNode.port.onmessage = (event: MessageEvent) => {
+        if (disposed) return
+        const payload = event.data as { frame: ArrayBuffer }
+        if (!payload?.frame) return
+        const bytes = new Uint8Array(payload.frame)
+        void protocol.audioPushFrame(bytesToBase64(bytes)).catch(() => {})
+      }
+    }
+
     const start = async () => {
       unsupportedCodecRef.current = false
-      // 上次校准的底噪作为本次自动灵敏度的起点，避免刚连上就误开。
-      noiseFloorRef.current = Math.max(-90, Math.min(-20, config.noiseFloorDb || -60))
       try {
         context = new AudioContext({ sampleRate: 48000, latencyHint: 'interactive' })
       } catch {
@@ -374,210 +277,13 @@ export function useVoice({
       master.connect(context.destination)
       masterRef.current = master
 
-      if (config.nativeMic) {
-        // 原生采集在 Rust 侧完成并直接发包，这里只保留播放解码链路。
-      } else if (typeof AudioEncoder === 'undefined') {
-        onAudioError?.('当前系统不支持 WebCodecs Opus 编码，只能接收语音')
-      } else {
+      if (backend === 'webview') {
         try {
-          const encoder = new AudioEncoder({
-            output: (chunk) => {
-              if (mutedRef.current || disposed) return
-              const buffer = new Uint8Array(chunk.byteLength)
-              chunk.copyTo(buffer)
-              void protocol.sendVoiceData(bytesToBase64(buffer), sendCodec).catch(() => {})
-            },
-            error: () => onAudioError?.('Opus 编码器不可用，语音发送已停止'),
-          })
-          if (configureEncoder(encoder, config)) encoderRef.current = encoder
-          else onAudioError?.('无法初始化 Opus 编码器')
+          await openCapture()
         } catch {
-          onAudioError?.('无法初始化 Opus 编码器')
+          onAudioError?.('无法访问麦克风，请检查设备与系统权限')
         }
       }
-
-      const encodeFrame = (frame: CapturedFrame, fadeIn = 0, fadeOut = 0) => {
-        const encoder = encoderRef.current
-        if (!encoder || encoder.state !== 'configured' || mutedRef.current || disposed) return
-        try {
-          const rate = context?.sampleRate ?? 48000
-          const inSamples = Math.min(frame.frames, Math.round(fadeIn * rate))
-          const outSamples = Math.min(frame.frames, Math.round(fadeOut * rate))
-          let data: ArrayBuffer | ArrayBufferView = frame.frame
-          if (inSamples > 0 || outSamples > 0) {
-            // 包络必须写回真正送给编码器的缓冲，否则起停爆音照旧。
-            const samples = new Float32Array(frame.frames * frame.channels)
-            samples.set(new Float32Array(frame.frame))
-            for (let i = 0; i < frame.frames; i += 1) {
-              let envelope = 1
-              if (inSamples > 0 && i < inSamples) envelope *= i / inSamples
-              if (outSamples > 0 && i >= frame.frames - outSamples) {
-                envelope *= (frame.frames - i - 1) / outSamples
-              }
-              if (envelope === 1) continue
-              for (let channel = 0; channel < frame.channels; channel += 1) {
-                samples[i * frame.channels + channel] *= envelope
-              }
-            }
-            data = samples.buffer
-          }
-          const audioData = new AudioData({
-            format: 'f32',
-            sampleRate: rate,
-            numberOfFrames: frame.frames,
-            numberOfChannels: frame.channels,
-            timestamp: frame.timestamp,
-            data,
-          })
-          encoder.encode(audioData)
-          audioData.close()
-        } catch {
-          /* encoder hiccup */
-        }
-      }
-
-      if (!config.nativeMic)
-        try {
-          const stream = await requestMic()
-        if (disposed) {
-          stream.getTracks().forEach((track) => track.stop())
-          return
-        }
-        streamRef.current = stream
-        const moduleUrl = URL.createObjectURL(
-          new Blob([CAPTURE_WORKLET_SOURCE], { type: 'application/javascript' }),
-        )
-        await context.audioWorklet.addModule(moduleUrl)
-        URL.revokeObjectURL(moduleUrl)
-        const source = context.createMediaStreamSource(stream)
-        const captureGain = context.createGain()
-        captureGain.gain.value = Math.max(0, Math.min(2, config.inputVolume / 100))
-        captureGainRef.current = captureGain
-        captureNode = new AudioWorkletNode(context, CAPTURE_PROCESSOR, {
-          processorOptions: {
-            frameSize: Math.max(
-              128,
-              Math.round(((context.sampleRate || 48000) * config.frameSize) / 1000),
-            ),
-            channels: config.stereo || config.musicMode ? 2 : 1,
-            highPass: config.highPass,
-            gateEnabled: webviewSuppressor(config.noiseSuppressor) === 'gate',
-            gateThresholdDb:
-              config.inputSensitivity === 'auto'
-                ? autoVadThreshold(config.noiseFloorDb)
-                : config.vadThreshold,
-            gateDepthDb: Math.max(0, Math.min(40, config.gateDepth)),
-          },
-        })
-        const silentSink = context.createGain()
-        silentSink.gain.value = 0
-        source.connect(captureGain)
-        captureGain.connect(captureNode)
-        captureNode.connect(silentSink)
-        silentSink.connect(context.destination)
-
-        captureNode.port.onmessage = (event: MessageEvent) => {
-          if (disposed) return
-          const payload = event.data as {
-            frame: ArrayBuffer
-            frames: number
-            channels: number
-            level: number
-            timestamp: number
-          }
-          lastLevelRef.current = payload.level
-          const current = audioRef.current
-          const levelDb = levelToDb(payload.level)
-          // 底噪跟踪只参考「门控关闭」的帧，说话时不让阈值跟着人声爬升。
-          noiseFloorRef.current = nextNoiseFloor(
-            noiseFloorRef.current,
-            levelDb,
-            wasOpenRef.current,
-          )
-          const thresholdDb =
-            current.inputSensitivity === 'auto'
-              ? autoVadThreshold(noiseFloorRef.current)
-              : current.vadThreshold
-
-          // 高通 / 噪声门参数随设置与自动阈值实时下推到音频线程，
-          // 阈值取整后再比较，避免每帧都发消息。
-          const desiredHighPass = current.highPass
-          const desiredGate = webviewSuppressor(current.noiseSuppressor) === 'gate'
-          const desiredThreshold = Math.round(thresholdDb)
-          const desiredDepth = Math.max(0, Math.min(40, current.gateDepth))
-          const signature = `${desiredHighPass}|${desiredGate}|${desiredThreshold}|${desiredDepth}`
-          if (signature !== paramsSignatureRef.current) {
-            paramsSignatureRef.current = signature
-            captureNode?.port.postMessage({
-              type: 'params',
-              highPass: desiredHighPass,
-              gateEnabled: desiredGate,
-              gateThresholdDb: desiredThreshold,
-              gateDepthDb: desiredDepth,
-            })
-          }
-
-          window.dispatchEvent(
-            new CustomEvent('rayspeak:level', {
-              detail: {
-                level: payload.level,
-                db: levelDb,
-                floorDb: noiseFloorRef.current,
-                thresholdDb,
-                auto: current.inputSensitivity === 'auto',
-              },
-            }),
-          )
-          if (payload.level >= Math.pow(10, thresholdDb / 20)) {
-            gateUntilRef.current = payload.timestamp + Math.max(MIN_HOLD_US, current.voiceHoldMs * 1000)
-          }
-          const gateOpen =
-            current.inputMode === 'open'
-              ? true
-              : current.inputMode === 'ptt'
-                ? current.pttHeld
-                : payload.timestamp < gateUntilRef.current
-
-          const frame: CapturedFrame = {
-            frame: payload.frame,
-            frames: payload.frames,
-            channels: payload.channels,
-            timestamp: payload.timestamp,
-          }
-          if (gateOpen) {
-            if (!wasOpenRef.current) {
-              let fading = true
-              for (const buffered of prerollRef.current) {
-                encodeFrame(buffered, fading ? 0.012 : 0)
-                fading = false
-              }
-              encodeFrame(frame, fading ? 0.012 : 0)
-            } else {
-              encodeFrame(frame)
-            }
-            prerollRef.current = []
-          } else {
-            if (wasOpenRef.current) {
-              encodeFrame(frame, 0, 0.012)
-              prerollRef.current = []
-            } else {
-              prerollRef.current.push(frame)
-            }
-            const keep = Math.max(1, Math.ceil(MAX_PREROLL_MS / Math.max(1, current.frameSize)))
-            while (prerollRef.current.length > keep) prerollRef.current.shift()
-          }
-          wasOpenRef.current = gateOpen
-
-          if (!mutedRef.current && gateOpen && payload.level > 0.004) {
-            onSelfTalking(true)
-            if (selfTimerRef.current) window.clearTimeout(selfTimerRef.current)
-            selfTimerRef.current = window.setTimeout(() => onSelfTalking(false), 420)
-          }
-        }
-      } catch {
-        onAudioError?.('无法访问麦克风，请检查设备与系统权限')
-      }
-
       void protocol.setVoiceEnabled(true).catch(() => {})
 
       decoderTimer = window.setInterval(() => {
@@ -902,5 +608,5 @@ export function useVoice({
       teardown()
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [enabled, captureKey])
+  }, [enabled, backend, captureKey])
 }

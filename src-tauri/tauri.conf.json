@@ -41,7 +41,8 @@
       "icons/icon.ico"
     ],
     "resources": {
-      "resources/easytier/*": "easytier/"
+      "resources/easytier/*": "easytier/",
+      "resources/volc/**/*": "volc/"
     },
     "windows": {
       "nsis": {

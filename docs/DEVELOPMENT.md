@@ -42,22 +42,35 @@ npm run app:build
 
 `app:dev` / `app:build` 由 `scripts/tauri-run.mjs` 包装：它会从 `vswhere` 找到
 Visual Studio BuildTools 自带的 CMake，并设置 `CMAKE_POLICY_VERSION_MINIMUM=3.5`
-（`audiopus_sys` 内置的 Opus 1.3 仍声明 `cmake_minimum_required(VERSION 3.1)`）。
-直接运行 cargo 时，把 BuildTools 的
-`Common7/IDE/CommonExtensions/Microsoft/CMake/CMake/bin` 加入 `PATH` 即可。
+（`audiopus_sys` 内置的 Opus 1.3 仍声明 `cmake_minimum_required(VERSION 3.1)`）；
+同时把 BuildTools 的 `cl.exe` 与 Windows SDK 的 `rc.exe` 目录补进 `PATH`，
+普通 PowerShell/CMD 也能直接构建。
 
-原生音频依赖（`cpal`、`audiopus`/libopus、`aec-rs-sys`/SpeexDSP）只影响构建，
-不需要用户侧安装任何东西；libopus 与 speexdsp 都以静态库链接进 exe。
+`cpal`、`aec-rs-sys`、`nnnoiseless` 已在 0.4 移除，构建不再需要 CMake 之外的
+SpeexDSP/RNNoise 依赖，也不再需要 `libclang`（bindgen）。libopus 仍以静态库链接。
 
-`aec-rs-sys` 在构建时用 bindgen 生成绑定，需要 `libclang`。`scripts/tauri-run.mjs`
-会自动从 pip 的用户目录查找 `libclang.dll`；如果没有，安装一次：
+### 火山 veRTC SDK（可选）
+
+AI 降噪依赖火山 veRTC，SDK 不入库（约 67 MB）：
 
 ```bash
-python -m pip install --user libclang
+npm run volc:fetch                 # 默认从 ../_volc_probe/verify 复制
+npm run volc:fetch -- --from DIR   # 指定 SDK 根目录（含 include/ lib/ bin/）
+npm run volc:fetch -- --download   # 从官方直链下载
 ```
 
-直接运行 `cargo check` 时还需要手动设置 `LIBCLANG_PATH`（指向包含
-`libclang.dll` 的目录）与 `CMAKE`，否则构建脚本会失败。
+产物在 `src-tauri/resources/volc/`（运行库 + 模型，打包进安装包）与
+`src-tauri/volc-sdk/`（编译期头文件与导入库），两者都被 `.gitignore` 排除。
+缺少 SDK 时 `shim/volc_audio.cc` 不参与编译，应用仍能构建，运行期自动回退浏览器采集。
+
+AppId 只从 `RAYSPEAK_VOLC_APPID` 或 `src-tauri/resources/volc/appid.txt`
+（未入库）读取。排查采集可用性：
+
+```bash
+rayspeak.exe --audio-status   # compiled / dllLoaded / appId / error
+rayspeak.exe --mic-diag 3     # 走 veRTC 采集录 WAV + 客观指标
+rayspeak.exe --mic-scan       # 逐个设备探测是否有信号
+```
 
 输出：
 

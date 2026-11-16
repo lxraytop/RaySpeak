@@ -21,8 +21,8 @@ npm run app:build
 | `src-tauri/target/release/bundle/nsis/RaySpeak_0.3.0_x64-setup.exe` | 安装包（NSIS，currentUser） |
 
 > `app:build` 会先执行 `vite build` 生成 `dist/`，再编译 Rust 并调用 NSIS。
-> 不要直接 `npx tauri build`：它会绕过 `scripts/tauri-run.mjs`，导致 CMake 和
-> `libclang` 环境变量缺失。
+> 不要直接 `npx tauri build`：它会绕过 `scripts/tauri-run.mjs`，导致 CMake、
+> `cl.exe`/`rc.exe` 的 PATH 缺失。
 
 ---
 
@@ -39,30 +39,25 @@ npm run app:build
 
 ### 2.2 构建期额外依赖
 
-本项目链接两个 C 库，均由构建脚本静态编译进 exe，最终用户无需安装：
+构建期只需要 **libopus**（`audiopus_sys`，CMake）与 MSVC C++ 编译器：
 
-- **libopus**（`audiopus_sys`）：使用 CMake 构建。
-- **SpeexDSP**（`aec-rs-sys`）：使用 CMake 构建；bindgen 生成绑定时需要 `libclang`。
+- libopus 由 CMake 静态编译进 exe。
+- 音频采集层（0.4 起）用火山 veRTC：`shim/volc_audio.cc` 由 `cc` 编译，
+  链接期 `/DELAYLOAD:VolcEngineRTC.dll`，运行期从 `resources/volc` 加载。
+- **不再需要 SpeexDSP / `aec-rs-sys` / `libclang`**（已删除）。
+- `tauri-run.mjs` 会把 BuildTools 的 `cl.exe` 与 Windows SDK 的 `rc.exe`
+  补进 `PATH`；直接 cargo 构建时若报 `RC.EXE`/找不到 `cl.exe`，手动补两段路径即可。
 
-> RNNoise 走 `nnnoiseless`（Xiph RNNoise 的纯 Rust 移植，已关闭默认 feature），
-> 不引入额外的 C 库或构建期依赖，只是编译时间会多几秒。
-
-安装 `libclang`（只需一次）：
-
-```bash
-python -m pip install --user libclang
-```
-
-`scripts/tauri-run.mjs` 会自动在 pip 用户目录中查找
-`clang/native/libclang.dll` 并设置 `LIBCLANG_PATH`。如果 Python 安装位置特殊，
-可手动指定：
+火山 SDK（可选，缺失时自动回退浏览器采集）首次构建前执行：
 
 ```bash
-export LIBCLANG_PATH="C:/Users/<you>/AppData/Roaming/Python/Python310/site-packages/clang/native"
+npm run volc:fetch                  # 默认从 ../_volc_probe/verify 复制
+npm run volc:fetch -- --download    # 或从官方直链下载
 ```
 
-> 不需要安装 Meson/Ninja：我们使用 SpeexDSP，而不是需要 Meson 的
-> `webrtc-audio-processing`。
+体积约 67 MB：`VolcEngineRTC.dll` / `RTCFFmpeg.dll` / `openh264-4.dll` /
+`pthreadVC2.dll` / `AUDIO_MODEL/models/`。**不要带 `effect.dll`**（36 MB，未使用）。
+AppId 只从 `RAYSPEAK_VOLC_APPID` 或 `src-tauri/resources/volc/appid.txt` 读取。
 
 ### 2.3 本机（当前开发机）路径
 
@@ -76,7 +71,7 @@ export CARGO_HOME="F:/dev/cargo"
 # 仅为直接运行 cargo 时需要；npm run app:* 会自动处理
 export CMAKE="F:/Program Files (x86)/Microsoft Visual Studio/18/BuildTools/Common7/IDE/CommonExtensions/Microsoft/CMake/CMake/bin/cmake.exe"
 export CMAKE_POLICY_VERSION_MINIMUM=3.5
-export LIBCLANG_PATH="C:/Users/Lenovo/AppData/Roaming/Python/Python310/site-packages/clang/native"
+export PATH="C:/Program Files (x86)/Windows Kits/10/bin/10.0.26100.0/x64:/f/Program Files (x86)/Microsoft Visual Studio/18/BuildTools/VC/Tools/MSVC/14.50.35717/bin/HostX64/x64:$PATH"
 ```
 
 ---
@@ -110,7 +105,7 @@ npm run app:build -- --no-bundle
 
 1. 用 `vswhere` 找到 Visual Studio Build Tools 自带的 CMake；
 2. 设置 `CMAKE` 与 `CMAKE_POLICY_VERSION_MINIMUM=3.5`；
-3. 从 pip 用户目录探测 `libclang.dll` 并设置 `LIBCLANG_PATH`；
+3. 把 MSVC 的 `cl.exe` 与 Windows SDK 的 `rc.exe` 目录补进 `PATH`；
 4. 以仓库根目录为 cwd 启动 Tauri CLI。
 
 ---
@@ -122,7 +117,7 @@ npm run app:build
   ├─ vite build                  → dist/
   ├─ cargo build --release       → src-tauri/target/release/rayspeak.exe
   │    ├─ audiopus_sys (CMake)   → 静态 libopus
-  │    └─ aec-rs-sys  (CMake)    → 静态 speexdsp
+  │    └─ cc + volc shim         → 链接 VolcEngineRTC.lib（延迟加载）
   └─ tauri-bundler + makensis    → bundle/nsis/RaySpeak_0.3.0_x64-setup.exe
 ```
 
@@ -172,22 +167,18 @@ npm run app:build
 - Opus 1.3 的 CMakeLists 仍声明 3.1，必须保留
   `CMAKE_POLICY_VERSION_MINIMUM=3.5`。
 
-### 6.3 `libclang` / bindgen 失败
+### 6.3 火山 shim 编译失败
 
-```
-Unable to find libclang
-```
-
-```bash
-python -m pip install --user libclang
-```
-
-并确认 `LIBCLANG_PATH` 指向包含 `libclang.dll` 的目录（不是 DLL 本身）。
-`npm run app:*` 会自动探测常见 pip 路径。
+先确认 `npm run volc:fetch` 已生成 `src-tauri/volc-sdk/include` 与
+`lib/x64/VolcEngineRTC.lib`。如果报找不到 `<cstdint>` 或 `delayimp.lib`，
+说明构建脚本没找到 MSVC：在 `PATH` 里补上
+`.../VC/Tools/MSVC/<ver>/bin/HostX64/x64` 与
+`C:/Program Files (x86)/Windows Kits/10/bin/<ver>/x64`。
+`shim/volc_audio.cc` 必须带 `/utf-8` 编译，否则中文注释会吞掉换行。
 
 ### 6.4 首次构建很慢
 
-Rust release 首次构建需要编译 Tauri、libopus、SpeexDSP，通常 5–15 分钟；
+Rust release 首次构建需要编译 Tauri、libopus 与 volc shim，通常 5–15 分钟；
 增量构建约 1 分钟。不要为了“快”删除 `src-tauri/target/`，除非遇到链接缓存问题。
 
 ### 6.5 安装包装完打不开 / 黑屏
@@ -212,8 +203,14 @@ rayspeak.exe --mic-diag 8   # 默认麦克风录 8 秒，输出 WAV + 指标
 前端 DSP 与 Rust DSP 也可以离线验收，不需要任何音频设备：
 
 ```bash
-npm run audio:check                        # AudioWorklet 的 7 项断言
-cd src-tauri && cargo test --lib           # Rust 侧门控/限幅/RNNoise/重采样
+npm run audio:check                        # AudioWorklet 的 8 项断言
+cd src-tauri && cargo test --lib           # Rust 侧门控/高通/噪声门/限幅 + 屏幕共享
+```
+
+采集可用性单独排查（不需要连服务器）：
+
+```bash
+rayspeak.exe --audio-status  # compiled / dllLoaded / appId / error
 ```
 
 判断「电流声」来源时用麦克风诊断（会录 WAV，需现场说话）：

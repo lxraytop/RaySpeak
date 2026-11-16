@@ -5,6 +5,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 mod audio;
+mod audio_volc;
 mod micdiag;
 mod share;
 
@@ -108,7 +109,7 @@ struct Bridge {
     resolved_host: Arc<Mutex<Option<String>>>,
     channel_quality: Mutex<HashMap<u64, u32>>,
     pending_deep_link: Mutex<Option<String>>,
-    audio: Mutex<Option<Arc<audio::AudioEngine>>>,
+    audio: Mutex<Option<Arc<audio::AudioService>>>,
 }
 
 impl Bridge {
@@ -1732,35 +1733,76 @@ fn set_voice_enabled(state: State<'_, Arc<Bridge>>, enabled: bool) {
 }
 
 #[tauri::command]
-fn apply_native_audio(state: State<'_, Arc<Bridge>>, config: audio::NativeAudioConfig) {
-    let engine = state.inner().audio.lock().unwrap().clone();
-    if let Some(engine) = engine {
-        engine.apply_config(config);
+fn apply_audio_config(state: State<'_, Arc<Bridge>>, config: audio::AudioConfig) {
+    if let Some(service) = state.inner().audio.lock().unwrap().clone() {
+        service.apply_config(config);
     }
 }
 
 #[tauri::command]
-fn list_native_audio_inputs() -> Vec<String> {
-    audio::list_input_devices()
+fn audio_list_devices(state: State<'_, Arc<Bridge>>) -> Result<Vec<audio::AudioDevice>, String> {
+    let service = state
+        .inner()
+        .audio
+        .lock()
+        .unwrap()
+        .clone()
+        .ok_or_else(|| "音频服务未启动".to_string())?;
+    service.list_devices()
 }
 
 #[tauri::command]
-fn set_native_ptt(state: State<'_, Arc<Bridge>>, active: bool) {
-    if let Some(engine) = state.inner().audio.lock().unwrap().clone() {
-        engine.set_ptt(active);
-    }
-}
-
-#[tauri::command]
-fn native_audio_stats(state: State<'_, Arc<Bridge>>) -> audio::AudioStats {
+fn audio_status(state: State<'_, Arc<Bridge>>) -> audio::AudioStatus {
     state
         .inner()
         .audio
         .lock()
         .unwrap()
         .as_ref()
-        .map(|engine| engine.snapshot())
+        .map(|service| service.status())
+        .unwrap_or(audio::AudioStatus {
+            backend: String::new(),
+            fallback: false,
+            error: Some("音频服务未启动".to_string()),
+            volc: audio_volc::status(None),
+        })
+}
+
+#[tauri::command]
+fn audio_set_ptt(state: State<'_, Arc<Bridge>>, active: bool) {
+    if let Some(service) = state.inner().audio.lock().unwrap().clone() {
+        service.set_ptt(active);
+    }
+}
+
+#[tauri::command]
+fn audio_stats(state: State<'_, Arc<Bridge>>) -> audio::AudioStats {
+    state
+        .inner()
+        .audio
+        .lock()
+        .unwrap()
+        .as_ref()
+        .map(|service| service.snapshot())
         .unwrap_or_default()
+}
+
+/// WebView 回退链路的 PCM 注入：前端把 AudioWorklet 的 f32（小端）帧转 base64，
+/// Rust 侧统一做门控、编码与发包，两条链路共用同一套语义。
+#[tauri::command]
+fn audio_push_frame(state: State<'_, Arc<Bridge>>, data: String) -> Result<(), String> {
+    let bytes = BASE64.decode(data).map_err(clean_error)?;
+    if bytes.is_empty() || bytes.len() % 4 != 0 {
+        return Err("音频帧长度非法".to_string());
+    }
+    let pcm = bytes
+        .chunks_exact(4)
+        .map(|chunk| f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]))
+        .collect();
+    if let Some(service) = state.inner().audio.lock().unwrap().clone() {
+        service.push_frame(pcm);
+    }
+    Ok(())
 }
 
 #[tauri::command]
@@ -1861,6 +1903,11 @@ pub fn mic_scan() -> String {
     micdiag::scan()
 }
 
+/// 火山采集可用性（SDK / DLL / AppId），供 `rayspeak.exe --audio-status` 使用。
+pub fn audio_status_report() -> String {
+    serde_json::to_string(&audio_volc::status(None)).unwrap_or_default()
+}
+
 /// 设置页的「检测麦克风输入」：每个设备只录 0.8 秒，避免占用设备太久。
 #[tauri::command]
 fn probe_mic_devices() -> Result<String, String> {
@@ -1907,7 +1954,11 @@ pub fn run() {
                 let _ = app.deep_link().register_all();
             }
             let bridge = app.state::<Arc<Bridge>>();
-            let engine = Arc::new(audio::AudioEngine::start(app.handle().clone()));
+            let resource_dir = app.path().resource_dir().ok();
+            let engine = Arc::new(audio::AudioService::start(
+                app.handle().clone(),
+                resource_dir,
+            ));
             *bridge.audio.lock().unwrap() = Some(engine);
             share::setup(app);
             Ok(())
@@ -1948,10 +1999,12 @@ pub fn run() {
             upload_avatar,
             delete_avatar,
             set_voice_enabled,
-            apply_native_audio,
-            list_native_audio_inputs,
-            set_native_ptt,
-            native_audio_stats,
+            apply_audio_config,
+            audio_list_devices,
+            audio_status,
+            audio_set_ptt,
+            audio_stats,
+            audio_push_frame,
             probe_mic_devices,
             send_voice_data,
             set_audio_state,

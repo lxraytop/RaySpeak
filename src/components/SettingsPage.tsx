@@ -34,7 +34,6 @@ import {
   autoVadThreshold,
   backgroundPresets,
   defaultSettings,
-  effectiveNoiseSuppressor,
   effectiveVadThreshold,
   isDark,
   newProfileId,
@@ -51,7 +50,9 @@ import {
   listenEvent,
   pickSavePath,
   protocol,
-  type NativeAudioStats,
+  type AudioDeviceDto,
+  type AudioStats,
+  type AudioStatusDto,
 } from '../protocol'
 import {
   ensureNotifyPermission,
@@ -294,7 +295,9 @@ export function SettingsPage({
     '点击「刷新设备」授予麦克风权限后可显示完整设备名称',
   )
   const [appInfo, setAppInfo] = useState<{ version: string; dataDir: string } | null>(null)
-  const [nativeStats, setNativeStats] = useState<NativeAudioStats | null>(null)
+  const [nativeStats, setNativeStats] = useState<AudioStats | null>(null)
+  const [volcDevices, setVolcDevices] = useState<AudioDeviceDto[]>([])
+  const [audioStatus, setAudioStatus] = useState<AudioStatusDto | null>(null)
   const [renaming, setRenaming] = useState(false)
   const [profileName, setProfileName] = useState('')
 
@@ -331,10 +334,9 @@ export function SettingsPage({
     let disposed = false
     void (async () => {
       const list = await enumerateDevices()
-      // 原生采集按设备名工作；如果从未授权过，label 全空，选择会退化成系统默认。
-      // 只在开启原生采集时自动授权一次，避免普通用户莫名弹出麦克风权限。
+      // 浏览器设备名需要授权；只有 WebView 后端依赖它。
       const noLabels = list.length > 0 && list.every((device) => !device.label)
-      if (!disposed && noLabels && settings.nativeMic) await refreshDevices()
+      if (!disposed && noLabels && settings.captureBackend === 'webview') await refreshDevices()
     })()
     const handler = () => void enumerateDevices()
     navigator.mediaDevices?.addEventListener?.('devicechange', handler)
@@ -342,7 +344,29 @@ export function SettingsPage({
       disposed = true
       navigator.mediaDevices?.removeEventListener?.('devicechange', handler)
     }
-  }, [section, enumerateDevices, settings.nativeMic])
+  }, [section, enumerateDevices, settings.captureBackend])
+
+  /** veRTC 设备列表由后端枚举；SDK 缺失时返回空并显示可用性提示。 */
+  const refreshVolcDevices = useCallback(async (): Promise<AudioDeviceDto[]> => {
+    if (demoMode) {
+      setVolcDevices([])
+      return []
+    }
+    try {
+      const list = await protocol.audioListDevices()
+      setVolcDevices(Array.isArray(list) ? list : [])
+      return Array.isArray(list) ? list : []
+    } catch {
+      setVolcDevices([])
+      return []
+    }
+  }, [demoMode])
+
+  useEffect(() => {
+    if (section !== 'audio' || demoMode) return
+    void refreshVolcDevices()
+    void protocol.audioStatus().then(setAudioStatus).catch(() => {})
+  }, [section, demoMode, refreshVolcDevices, settings.captureBackend])
 
   const refreshDevices = async (): Promise<MediaDeviceInfo[]> => {
     setGranting(true)
@@ -360,9 +384,8 @@ export function SettingsPage({
   }
 
   /**
-   * 选择输入设备时同时记录 cpal 设备名（`nativeInput`）。
-   * 浏览器只给 deviceId，原生采集只认名字；两者必须在选择瞬间绑定，
-   * 否则没授权、拿不到 label 时原生采集会悄悄回落到系统默认设备。
+   * 选择输入设备时同时绑定浏览器 deviceId（`inputDevice`）与
+   * veRTC 设备 ID（`nativeInput`），两条链路共用同一支麦克风。
    */
   const pickInputDevice = async (value: string) => {
     if (!value) {
@@ -374,10 +397,18 @@ export function SettingsPage({
       const list = await refreshDevices()
       label = list.find((device) => device.deviceId === value)?.label ?? ''
     }
-    if (!label && settings.nativeMic) {
-      onToast('未读到设备名称，原生采集会继续使用系统默认麦克风')
+    const native = volcDevices.find((device) => device.name === label)
+    onChange({ inputDevice: value, nativeInput: native?.id ?? '' })
+  }
+
+  const pickVolcDevice = (value: string) => {
+    if (!value) {
+      onChange({ nativeInput: '' })
+      return
     }
-    onChange({ inputDevice: value, nativeInput: label })
+    const device = volcDevices.find((item) => item.id === value)
+    const match = inputOptions.find((option) => option.label === device?.name)
+    onChange(match ? { nativeInput: value, inputDevice: match.value } : { nativeInput: value })
   }
 
   const probeDevices = async () => {
@@ -393,10 +424,14 @@ export function SettingsPage({
         devices: Array<{ device: string; hasSignal: boolean; rmsDbfs: number; peakDbfs: number }>
       }
       setProbeRows(parsed.devices)
+      const currentName =
+        settings.captureBackend === 'volc'
+          ? volcDevices.find((device) => device.id === settings.nativeInput)?.name ?? '系统默认'
+          : inputOptions.find((option) => option.value === settings.inputDevice)?.label ?? '系统默认'
       const dead = parsed.devices.filter((row) => !row.hasSignal)
       if (dead.length === parsed.devices.length) {
         onToast('所有输入设备都没有信号：检查系统麦克风权限或耳机物理静音开关')
-      } else if (dead.some((row) => row.device === inputOptions.find((o) => o.value === settings.inputDevice)?.label)) {
+      } else if (dead.some((row) => row.device === currentName)) {
         onToast('当前选择的麦克风没有信号，建议改选下面有信号的设备')
       }
     } catch {
@@ -407,26 +442,32 @@ export function SettingsPage({
   }
 
   useEffect(() => {
-    if (section !== 'audio' || demoMode || !settings.nativeMic) {
+    if (section !== 'audio' || demoMode) {
       setNativeStats(null)
       return
     }
     let disposed = false
     const pull = () => {
       protocol
-        .nativeAudioStats()
+        .audioStats()
         .then((stats) => {
           if (!disposed) setNativeStats(stats)
         })
         .catch(() => {})
+      protocol
+        .audioStatus()
+        .then((status) => {
+          if (!disposed) setAudioStatus(status)
+        })
+        .catch(() => {})
     }
     pull()
-    const timer = window.setInterval(pull, 1000)
+    const timer = window.setInterval(pull, 1500)
     return () => {
       disposed = true
       window.clearInterval(timer)
     }
-  }, [section, settings.nativeMic, demoMode])
+  }, [section, demoMode])
 
   // 本地测试 / 校准 / 设备检测会自己打开麦克风：先让原生采集释放设备，
   // 否则两个采集流会抢同一支麦克风（原生侧报设备占用，界面又自动回退）。
@@ -436,9 +477,9 @@ export function SettingsPage({
   }, [testing, calibrating, probing, granting, onAudioTestHold])
   useEffect(() => () => onAudioTestHold?.(false), [onAudioTestHold])
 
-  /** 原生采集关闭需要一次 IPC 往返 + 120ms 防抖，开麦前等一下。 */
+  /** 火山采集停止需要一次 IPC 往返 + 120ms 防抖，开麦前等一下。 */
   const waitForNativeRelease = async () => {
-    if (!settings.nativeMic) return
+    if (settings.captureBackend !== 'volc') return
     await new Promise((resolve) => window.setTimeout(resolve, 260))
   }
 
@@ -559,30 +600,14 @@ export function SettingsPage({
     onToast,
   ])
 
-  // 已连接时优先显示真实链路的电平与阈值（AudioWorklet 上报），
-  // 未连接或原生采集时退回本地测试 / 原生统计。
+  // 已连接时电平由 Rust 统一上报（火山与 WebView 两条链路一致）。
   useEffect(() => {
-    if (section !== 'audio' || !connected || demoMode || settings.nativeMic) {
+    if (section !== 'audio' || demoMode) {
       setLiveDb(null)
       setLiveThreshold(null)
       setLiveFloor(null)
       return
     }
-    const handler = (event: Event) => {
-      const detail = (
-        event as CustomEvent<{ db?: number; thresholdDb?: number; floorDb?: number }>
-      ).detail
-      if (!detail || typeof detail.db !== 'number') return
-      setLiveDb(detail.db)
-      if (typeof detail.thresholdDb === 'number') setLiveThreshold(detail.thresholdDb)
-      if (typeof detail.floorDb === 'number') setLiveFloor(detail.floorDb)
-    }
-    window.addEventListener('rayspeak:level', handler)
-    return () => window.removeEventListener('rayspeak:level', handler)
-  }, [section, connected, demoMode, settings.nativeMic])
-
-  useEffect(() => {
-    if (section !== 'audio' || demoMode || !settings.nativeMic) return
     let off: (() => void) | undefined
     let disposed = false
     void listenEvent<{ talking: boolean; levelDb: number }>('ts://mic-activity', (event) => {
@@ -595,7 +620,7 @@ export function SettingsPage({
       disposed = true
       off?.()
     }
-  }, [section, demoMode, settings.nativeMic])
+  }, [section, demoMode])
 
   const calibrateInput = async () => {
     if (calibrating) return
@@ -705,6 +730,28 @@ export function SettingsPage({
   ) {
     outputOptions.push({ value: settings.outputDevice, label: '已保存的扬声器' })
   }
+
+  const volcOptions = [
+    { value: '', label: '系统默认' },
+    ...volcDevices.map((device) => ({
+      value: device.id,
+      label: device.isDefault ? `${device.name}（系统默认）` : device.name,
+    })),
+  ]
+  if (settings.nativeInput && !volcOptions.some((item) => item.value === settings.nativeInput)) {
+    volcOptions.push({ value: settings.nativeInput, label: '已保存的设备' })
+  }
+  const volcNote = demoMode
+    ? '演示模式不枚举设备'
+    : !audioStatus
+      ? '检测中…'
+      : !audioStatus.volc.compiled
+        ? '当前构建未包含火山 SDK'
+        : !audioStatus.volc.appId
+          ? '缺少 AppId（RAYSPEAK_VOLC_APPID）'
+          : audioStatus.fallback
+            ? '火山采集启动失败，已回退浏览器'
+            : `SDK 已加载 · ${volcDevices.length} 个设备`
 
   const testNotification = async () => {
     if (settings.notifySound) playNotifyTone(settings.notifyTone)
@@ -843,9 +890,7 @@ export function SettingsPage({
   const presetId = activeProcessPreset(settings)
   const activeSuppressor =
     noiseSuppressors.find((item) => item.id === settings.noiseSuppressor) ?? noiseSuppressors[2]
-  const effectiveSuppressor = effectiveNoiseSuppressor(settings)
-  const effectiveLabel =
-    noiseSuppressors.find((item) => item.id === effectiveSuppressor)?.name ?? '关闭'
+  const effectiveLabel = activeSuppressor.name
 
   const activeProfile =
     settings.audioProfiles.find((profile) => profile.id === settings.activeProfileId) ??
@@ -1147,38 +1192,110 @@ export function SettingsPage({
                 )}
               </SetCard>
 
-              <SetCard title="麦克风" desc="设备、原生采集与输入检测">
+              <SetCard
+                title="采集与 AI 降噪"
+                desc="火山 veRTC 负责设备、3A 与 AI 降噪；浏览器链路作为回退"
+              >
                 <SettingRow
-                  title="设备"
-                  desc="切换后立即重连采集；原生采集使用同一支麦克风"
+                  title="采集后端"
+                  desc="切换后立即重建采集；火山启动失败会自动回退浏览器"
                 >
-                  <Select
-                    value={settings.inputDevice}
-                    options={inputOptions}
-                    onChange={(value) => void pickInputDevice(value)}
+                  <Segmented
+                    value={settings.captureBackend}
+                    options={[
+                      { value: 'volc', label: '火山 veRTC' },
+                      { value: 'webview', label: '浏览器' },
+                    ]}
+                    onChange={(value) =>
+                      onChange({ captureBackend: value as Settings['captureBackend'] })
+                    }
                   />
                 </SettingRow>
-                <div className="inline-actions">
-                  <button className="small-btn" onClick={() => void refreshDevices()}>
-                    <RotateCcw size={13} strokeWidth={2} />
-                    刷新设备
-                  </button>
-                  <button
-                    className="small-btn"
-                    onClick={() => void probeDevices()}
-                    disabled={probing}
-                  >
-                    <Mic size={13} strokeWidth={2} />
-                    {probing ? '检测中…' : '检测输入'}
-                  </button>
-                  <span className="set-note">{deviceNote}</span>
-                </div>
+                {settings.captureBackend === 'volc' ? (
+                  <>
+                    <SettingRow title="麦克风设备" desc="由 veRTC 枚举；选择会同步给浏览器回退链路">
+                      <Select
+                        value={settings.nativeInput}
+                        options={volcOptions}
+                        onChange={pickVolcDevice}
+                      />
+                    </SettingRow>
+                    <div className="inline-actions">
+                      <button className="small-btn" onClick={() => void refreshVolcDevices()}>
+                        <RotateCcw size={13} strokeWidth={2} />
+                        刷新设备
+                      </button>
+                      <button
+                        className="small-btn"
+                        onClick={() => void probeDevices()}
+                        disabled={probing}
+                      >
+                        <Mic size={13} strokeWidth={2} />
+                        {probing ? '检测中…' : '检测输入'}
+                      </button>
+                      <span className="set-note">{volcNote}</span>
+                    </div>
+                    <SettingRow
+                      title="AI 降噪（火山 AINS）"
+                      desc="开启后使用 SDK 的神经网络降噪，与 NN 同代同族"
+                    >
+                      <Switch
+                        checked={settings.ansMode > 0}
+                        onChange={(value) =>
+                          onChange({ ansMode: value ? settings.ansMode || 3 : 0 })
+                        }
+                      />
+                    </SettingRow>
+                    <SettingRow title="降噪档位" desc="档位越高抑制越强；3 为 AI 降噪">
+                      <Select
+                        value={String(settings.ansMode)}
+                        options={[
+                          { value: '0', label: '关闭' },
+                          { value: '1', label: '低' },
+                          { value: '2', label: '中' },
+                          { value: '3', label: 'AI · 高（推荐）' },
+                          { value: '4', label: 'AI · 更高' },
+                        ]}
+                        onChange={(value) => onChange({ ansMode: Number(value) })}
+                      />
+                    </SettingRow>
+                    <p className="set-note">
+                      设备与 3A（回声消除/自动增益）由 veRTC 采集器管理；
+                      「语音处理」里的回声消除与自动增益只作用于浏览器链路。
+                      本地测试、自听与检测会临时暂停采集，结束后自动恢复。
+                    </p>
+                  </>
+                ) : (
+                  <>
+                    <SettingRow title="设备" desc="切换后立即重连采集">
+                      <Select
+                        value={settings.inputDevice}
+                        options={inputOptions}
+                        onChange={(value) => void pickInputDevice(value)}
+                      />
+                    </SettingRow>
+                    <div className="inline-actions">
+                      <button className="small-btn" onClick={() => void refreshDevices()}>
+                        <RotateCcw size={13} strokeWidth={2} />
+                        刷新设备
+                      </button>
+                      <span className="set-note">{deviceNote}</span>
+                    </div>
+                    <p className="set-note">
+                      浏览器链路支持 Chromium 内置降噪、回声消除与噪声门，没有 AI 降噪。
+                      外放场景建议保持「智能降噪」。
+                    </p>
+                  </>
+                )}
                 {probeRows.length > 0 && (
                   <div className="probe-list">
                     {probeRows.map((row) => {
-                      const match = inputOptions.find(
+                      const browserMatch = inputOptions.find(
                         (option) =>
                           option.label === row.device || option.label.includes(row.device),
+                      )
+                      const nativeMatch = volcDevices.find(
+                        (device) => device.name === row.device,
                       )
                       return (
                         <div className="probe-row" key={row.device}>
@@ -1187,52 +1304,50 @@ export function SettingsPage({
                           <span className="probe-level">
                             {row.hasSignal ? `${row.rmsDbfs.toFixed(0)} dBFS` : '无信号'}
                           </span>
-                          {!row.hasSignal && match && (
+                          {!row.hasSignal && (browserMatch || nativeMatch) && (
                             <span className="probe-hint">静音或不可用</span>
                           )}
-                          {row.hasSignal && match && match.value !== settings.inputDevice && (
-                            <button
-                              className="small-btn"
-                              onClick={() =>
-                                onChange({ inputDevice: match.value, nativeInput: row.device })
-                              }
-                            >
-                              改用此设备
-                            </button>
-                          )}
+                          {row.hasSignal &&
+                            settings.captureBackend === 'volc' &&
+                            nativeMatch &&
+                            nativeMatch.id !== settings.nativeInput && (
+                              <button
+                                className="small-btn"
+                                onClick={() => pickVolcDevice(nativeMatch.id)}
+                              >
+                                改用此设备
+                              </button>
+                            )}
+                          {row.hasSignal &&
+                            settings.captureBackend === 'webview' &&
+                            browserMatch &&
+                            browserMatch.value !== settings.inputDevice && (
+                              <button
+                                className="small-btn"
+                                onClick={() =>
+                                  onChange({
+                                    inputDevice: browserMatch.value,
+                                    nativeInput: nativeMatch?.id ?? '',
+                                  })
+                                }
+                              >
+                                改用此设备
+                              </button>
+                            )}
                         </div>
                       )
                     })}
                     <p className="set-note">
-                      每个设备打开 0.8 秒；无信号通常是系统未授权、耳机物理静音开关，
-                      或被其他程序独占。
+                      每个设备打开 0.8 秒（走火山采集）；无信号通常是系统未授权、
+                      耳机物理静音开关，或被其他程序独占。
                     </p>
                   </div>
                 )}
-                {settings.nativeMic && (
-                  <p className="set-note">
-                    原生采集按设备名打开麦克风；本地测试、自听与「检测输入」会临时暂停原生采集，
-                    结束后自动恢复，避免两个采集流抢同一支设备。
-                  </p>
-                )}
-                <SettingRow
-                  title="原生采集（实验性）"
-                  desc="Rust 直接采集并编码，支持 SpeexDSP / RNNoise 降噪"
-                >
-                  <Switch
-                    checked={settings.nativeMic}
-                    onChange={(value) => onChange({ nativeMic: value })}
-                  />
-                </SettingRow>
-                <p className="set-note">
-                  原生采集无法提供回声消除（缺少播放参考信号）；外放场景建议关闭它，
-                  使用 WebView 链路 + 智能降噪。开启后若设备打不开会自动回退。
-                </p>
               </SetCard>
 
               <SetCard
                 title="音量与监听"
-                desc="本地测试与自听都走真实发送链路（高通 → 降噪 → 门控 → 限幅）"
+                desc="本地测试用于确认设备与增益；真实发送链路的电平在下方诊断卡片"
               >
                 <SettingRow title="麦克风增益" desc="过高会引入底噪，建议先校准底噪再微调">
                   <Slider
@@ -1290,7 +1405,7 @@ export function SettingsPage({
                   />
                 </SettingRow>
                 <p className="set-note">
-                  原生采集开启时，本地测试与自听会临时暂停原生采集（结束后自动恢复）；
+                  采集开启时，本地测试与自听会临时暂停采集（结束后自动恢复）；
                   默认输出若是 FxSound 等虚拟增强设备，其自身音效会干扰判断，
                   试听时请直接选耳机/扬声器的物理设备。
                 </p>
@@ -1423,12 +1538,12 @@ export function SettingsPage({
                   />
                 </SettingRow>
                 <p className="set-note">
-                  当前实际生效：{effectiveLabel}
-                  {activeSuppressor.path === 'native' && !settings.nativeMic
-                    ? '（该方式需要原生采集，已降级为噪声门）'
-                    : ''}
+                  当前生效：{effectiveLabel}。
+                  {settings.captureBackend === 'volc'
+                    ? '火山链路使用「AI 降噪」卡片里的 AINS 档位，这里的选项只在回退到浏览器时生效。'
+                    : '浏览器链路生效；需要 AI 降噪请切换到火山采集。'}
                 </p>
-                {effectiveSuppressor === 'gate' && (
+                {settings.captureBackend === 'webview' && settings.noiseSuppressor === 'gate' && (
                   <SettingRow
                     title="门的深度"
                     desc="低于阈值时压暗多少 dB，越大越安静但更易听出断点"
@@ -1445,14 +1560,21 @@ export function SettingsPage({
                 )}
                 <SettingRow
                   title="高通滤波"
-                  desc="80 Hz 以下整体切除，去掉桌面震动、空调与手持噪声"
+                  desc="80 Hz 以下整体切除，去掉桌面震动、空调与手持噪声（两条链路都生效）"
                 >
                   <Switch
                     checked={settings.highPass}
                     onChange={(value) => onChange({ highPass: value })}
                   />
                 </SettingRow>
-                <SettingRow title="自动增益" desc="自动拉平音量差异，开播前建议关掉做手动校准">
+                <SettingRow
+                  title="自动增益"
+                  desc={
+                    settings.captureBackend === 'volc'
+                      ? '火山采集自带的 AGC 已启用，此开关只影响浏览器链路'
+                      : '自动拉平音量差异，开播前建议关掉做手动校准'
+                  }
+                >
                   <Switch
                     checked={settings.autoGain}
                     onChange={(value) => onChange({ autoGain: value })}
@@ -1461,9 +1583,9 @@ export function SettingsPage({
                 <SettingRow
                   title="回声消除"
                   desc={
-                    settings.nativeMic
-                      ? '原生采集无播放参考，关闭后由系统/耳机自带的回声抑制负责'
-                      : '扬声器外放时抑制回流（WebView 采集链路生效）'
+                    settings.captureBackend === 'volc'
+                      ? '火山采集自带的 AEC 已启用，此开关只影响浏览器链路'
+                      : '扬声器外放时抑制回流（浏览器采集链路生效）'
                   }
                 >
                   <Switch
@@ -1536,48 +1658,51 @@ export function SettingsPage({
                 </SettingRow>
               </SetCard>
 
-              {settings.nativeMic && (
-                <SetCard
-                  title="采集诊断"
-                  desc="仅原生采集开启时上报；用于判断设备与链路是否稳定"
-                >
-                  <div className="perm-row">
-                    <span>采集引擎</span>
-                    <span
-                      className={`status-chip ${nativeStats?.micActive ? 'online' : 'unsupported'}`}
-                    >
-                      {nativeStats ? (nativeStats.micActive ? '运行中' : '未启动') : '等待连接'}
-                    </span>
-                  </div>
-                  <div className="perm-row">
-                    <span>输入设备</span>
-                    <strong>{nativeStats?.micDevice ?? '系统默认'}</strong>
-                  </div>
-                  <div className="perm-row">
-                    <span>设备采样率</span>
-                    <strong>{nativeStats?.micRate ? `${nativeStats.micRate} Hz` : '—'}</strong>
-                  </div>
-                  <div className="perm-row">
-                    <span>输入电平 / 发送门</span>
-                    <strong>
-                      {nativeStats
-                        ? `${nativeStats.micLevelDb.toFixed(0)} dBFS · ${nativeStats.micGate ? '开' : '关'}`
-                        : '—'}
-                    </strong>
-                  </div>
-                  <div className="perm-row">
-                    <span>已发送帧 / 输入溢出</span>
-                    <strong>
-                      {nativeStats
-                        ? `${nativeStats.micFrames} / ${nativeStats.micOverruns}`
-                        : '—'}
-                    </strong>
-                  </div>
-                  <p className="set-note">
-                    输入溢出持续增长说明采集回调跟不上 10ms 节奏，可换更低的设备采样率或关闭原生采集。
-                  </p>
-                </SetCard>
-              )}
+              <SetCard
+                title="采集诊断"
+                desc="Rust 采集服务上报；用于判断设备与链路是否稳定"
+              >
+                <div className="perm-row">
+                  <span>采集后端</span>
+                  <span
+                    className={`status-chip ${nativeStats?.micActive ? 'online' : 'unsupported'}`}
+                  >
+                    {nativeStats?.backend === 'volc'
+                      ? `火山 veRTC · ANS ${nativeStats.ansMode}`
+                      : nativeStats?.backend === 'webview'
+                        ? '浏览器回退'
+                        : '未启动'}
+                  </span>
+                </div>
+                <div className="perm-row">
+                  <span>输入设备</span>
+                  <strong>{nativeStats?.micDevice ?? '系统默认'}</strong>
+                </div>
+                <div className="perm-row">
+                  <span>设备采样率</span>
+                  <strong>{nativeStats?.micRate ? `${nativeStats.micRate} Hz` : '—'}</strong>
+                </div>
+                <div className="perm-row">
+                  <span>输入电平 / 发送门</span>
+                  <strong>
+                    {nativeStats
+                      ? `${nativeStats.micLevelDb.toFixed(0)} dBFS · ${nativeStats.micGate ? '开' : '关'}`
+                      : '—'}
+                  </strong>
+                </div>
+                <div className="perm-row">
+                  <span>已发送帧 / 输入溢出</span>
+                  <strong>
+                    {nativeStats
+                      ? `${nativeStats.micFrames} / ${nativeStats.micOverruns}`
+                      : '—'}
+                  </strong>
+                </div>
+                <p className="set-note">
+                  发送帧数只在已连接且开闸时增长；输入溢出持续增长说明后处理或 IPC 跟不上，
+                  浏览器回退链路可以尝试更长的帧长。
+                </p>
+              </SetCard>
             </>
           )}
 

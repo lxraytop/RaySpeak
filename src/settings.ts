@@ -6,7 +6,8 @@ import type {
   ThemeMode,
 } from './types'
 
-export type NoiseSuppressor = 'off' | 'gate' | 'chromium' | 'speex' | 'rnnoise'
+export type NoiseSuppressor = 'off' | 'gate' | 'chromium'
+export type CaptureBackend = 'volc' | 'webview'
 
 /**
  * 一套完整的音频配置。用户可保存多套并按场景切换（开会 / 游戏 / 音乐 / 外放）。
@@ -16,9 +17,12 @@ export type NoiseSuppressor = 'off' | 'gate' | 'chromium' | 'speex' | 'rnnoise'
 export interface AudioProfile {
   id: string
   name: string
+  /** 采集后端：火山 veRTC（默认）或浏览器 getUserMedia */
+  captureBackend: CaptureBackend
+  /** veRTC AI 降噪档位 0..4，3 = AI */
+  ansMode: number
   inputDevice: string
-  // 原生采集（cpal/WASAPI）只认设备名，与浏览器的 deviceId 是两个命名空间。
-  // 选择设备时同步写这里，避免运行期再依赖浏览器是否已授权拿到 label。
+  // veRTC 的设备 ID；选择设备时同步写这里，运行期不依赖浏览器是否已授权。
   nativeInput: string
   outputDevice: string
   inputVolume: number
@@ -33,7 +37,6 @@ export interface AudioProfile {
   highPass: boolean
   gateDepth: number
   autoGain: boolean
-  nativeMic: boolean
   musicMode: boolean
   bitrate: number
   frameSize: number
@@ -42,6 +45,8 @@ export interface AudioProfile {
 }
 
 export const AUDIO_PROFILE_KEYS: Array<keyof AudioProfile> = [
+  'captureBackend',
+  'ansMode',
   'inputDevice',
   'nativeInput',
   'outputDevice',
@@ -57,7 +62,6 @@ export const AUDIO_PROFILE_KEYS: Array<keyof AudioProfile> = [
   'highPass',
   'gateDepth',
   'autoGain',
-  'nativeMic',
   'musicMode',
   'bitrate',
   'frameSize',
@@ -141,6 +145,8 @@ export interface Settings {
   inputDevice: string
   nativeInput: string
   outputDevice: string
+  captureBackend: CaptureBackend
+  ansMode: number
   inputVolume: number
   outputVolume: number
   inputMode: 'vad' | 'ptt' | 'open'
@@ -153,7 +159,6 @@ export interface Settings {
   highPass: boolean
   gateDepth: number
   autoGain: boolean
-  nativeMic: boolean
   musicMode: boolean
   bitrate: number
   frameSize: number
@@ -265,6 +270,8 @@ export const defaultSettings: Settings = {
   inputDevice: '',
   nativeInput: '',
   outputDevice: '',
+  captureBackend: 'volc',
+  ansMode: 3,
   inputVolume: 100,
   outputVolume: 100,
   inputMode: 'vad',
@@ -277,7 +284,6 @@ export const defaultSettings: Settings = {
   highPass: true,
   gateDepth: 18,
   autoGain: true,
-  nativeMic: false,
   musicMode: false,
   bitrate: 64,
   frameSize: 20,
@@ -402,60 +408,34 @@ export const voiceProcessPresets: Array<{
 ]
 
 /**
- * 降噪方式元数据。`path` 说明该方式在哪种采集链路下真正生效：
- * WebView 只能用 Chromium 内置 NS 与噪声门；SpeexDSP / RNNoise 需要原生采集。
+ * WebView 采集链路的降噪方式元数据。
+ * 火山 veRTC 链路使用 SDK 自带的 AINS（见「AI 降噪」卡片），不走这里。
  */
 export const noiseSuppressors: Array<{
   id: NoiseSuppressor
   name: string
   short: string
   desc: string
-  path: 'webview' | 'native'
 }> = [
   {
     id: 'off',
     name: '关闭',
     short: '不做降噪',
     desc: '保留原始环境声，适合外接声卡且环境安静的场景',
-    path: 'webview',
   },
   {
     id: 'gate',
     name: '噪声门',
     short: '轻量 · 低延迟',
     desc: '低于阈值的底噪整体压暗，几乎不增加延迟，对键盘、风扇有效',
-    path: 'webview',
   },
   {
     id: 'chromium',
     name: '智能降噪',
     short: 'WebView 内置 · 通用',
     desc: 'Chromium 的谱减降噪，日常通话最稳，CPU 占用低',
-    path: 'webview',
-  },
-  {
-    id: 'speex',
-    name: 'SpeexDSP',
-    short: '原生 · 强度可控',
-    desc: 'Mumble 同源的谱减降噪，稳态噪声抑制更强，需开启原生麦克风',
-    path: 'native',
-  },
-  {
-    id: 'rnnoise',
-    name: 'RNNoise',
-    short: '原生 · 神经网络',
-    desc: 'Xiph 的循环神经网络降噪，对人声保留更好，需开启原生麦克风',
-    path: 'native',
   },
 ]
-
-export function effectiveNoiseSuppressor(settings: Settings) {
-  if (settings.nativeMic) return settings.noiseSuppressor
-  // WebView 链路只有 Chromium 与噪声门两种能力，其余降级为噪声门。
-  return settings.noiseSuppressor === 'speex' || settings.noiseSuppressor === 'rnnoise'
-    ? 'gate'
-    : settings.noiseSuppressor
-}
 
 export function activeProcessPreset(settings: Settings) {
   const match = voiceProcessPresets.find(
@@ -485,12 +465,16 @@ export function effectiveVadThreshold(settings: Settings) {
 
 /** 保证至少有一套配置，并且 activeProfileId 指向存在的配置。 */
 export function ensureProfiles(settings: Settings): Settings {
+  const migrate = (profile: AudioProfile): AudioProfile => ({
+    ...profile,
+    captureBackend: profile.captureBackend === 'webview' ? 'webview' : 'volc',
+    ansMode: Number.isFinite(profile.ansMode)
+      ? Math.max(0, Math.min(4, Number(profile.ansMode)))
+      : 3,
+    nativeInput: typeof profile.nativeInput === 'string' ? profile.nativeInput : '',
+  })
   if (settings.audioProfiles.length > 0) {
-    // 旧配置档没有 nativeInput 字段，补齐为「跟随系统默认」。
-    const profiles = settings.audioProfiles.map((profile) => ({
-      ...profile,
-      nativeInput: typeof profile.nativeInput === 'string' ? profile.nativeInput : '',
-    }))
+    const profiles = settings.audioProfiles.map(migrate)
     const active = profiles.some((item) => item.id === settings.activeProfileId)
     return {
       ...settings,
@@ -546,16 +530,29 @@ export function loadSettings(): Settings {
       typeof value === 'string' && value.includes('(') && value.includes(')') ? '' : value
     // 旧版本用布尔 noiseSuppress；升级时按「关 → off、开 → chromium」映射。
     const legacySuppress = (parsed as { noiseSuppress?: boolean }).noiseSuppress
+    const legacyNativeMic = (parsed as { nativeMic?: boolean }).nativeMic
     const suppressor: NoiseSuppressor = noiseSuppressors.some(
       (item) => item.id === parsed.noiseSuppressor,
     )
       ? (parsed.noiseSuppressor as NoiseSuppressor)
       : legacySuppress === false
         ? 'off'
-        : defaultSettings.noiseSuppressor
+        : parsed.noiseSuppressor === ('speex' as string) ||
+            parsed.noiseSuppressor === ('rnnoise' as string)
+          ? 'gate'
+          : defaultSettings.noiseSuppressor
     const result: Settings = {
       ...defaultSettings,
       ...parsed,
+      captureBackend:
+        parsed.captureBackend === 'webview' || parsed.captureBackend === 'volc'
+          ? parsed.captureBackend
+          : legacyNativeMic === true
+            ? 'volc'
+            : defaultSettings.captureBackend,
+      ansMode: Number.isFinite(parsed.ansMode)
+        ? Math.max(0, Math.min(4, Number(parsed.ansMode)))
+        : defaultSettings.ansMode,
       inputDevice: (legacyDevice(parsed.inputDevice) as string) ?? defaultSettings.inputDevice,
       nativeInput: typeof parsed.nativeInput === 'string' ? parsed.nativeInput : '',
       outputDevice:

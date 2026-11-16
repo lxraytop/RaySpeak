@@ -15,8 +15,9 @@ RaySpeak 是一个 Windows 桌面 TeamSpeak 3 第三方客户端：
 文字/私聊消息、头像、频道/服务器/组图标、频道文件传输、成员管理、Opus 语音收发、
 `ray://` 深链邀请、自定义右键菜单、主题与设置、**加密频道加入（`cpw` 哈希）**、
 成员进出提示音、房间头部在线状态与深浅色快捷键、轮廓化外观预设与高对比模式、
-头像与联系人目录本地持久化、**可切换的音频配置档**、**可选原生麦克风采集（Rust/WASAPI +
-SpeexDSP/RNNoise，编码后直接发包）**、麦克风诊断（`--mic-diag` / `--mic-scan`）、
+头像与联系人目录本地持久化、**可切换的音频配置档**、**火山 veRTC AI 降噪采集
+（失败自动回退浏览器采集，门控/编码统一在 Rust）**、麦克风诊断（`--mic-diag` /
+`--mic-scan` / `--audio-status`）、
 **屏幕共享独立页面（EasyTier 组网 + 原生 WGC 采集 + WebRTC，不经 TeamSpeak 服务器）**。
 
 「共享」与「文件」的房间入口当前**暂时隐藏**（命令、弹窗与设置项都还在），
@@ -46,21 +47,25 @@ npm run dev         # 浏览器演示模式（不连服务器）
 npm run typecheck   # 每次改 TS 必跑
 npm run audio:check # 采集侧 DSP 自检（7 项断言，无需设备）
 npm run easytier:fetch # 下载并校验屏幕共享用的 EasyTier 内核（首次构建前执行）
+npm run volc:fetch     # 拉取并校验音频用的火山 veRTC SDK（首次构建前执行，不入库）
 npm run app:dev     # Tauri 开发窗口
 npm run app:build   # 生产构建 + NSIS 安装包
 ```
 
 `app:dev` / `app:build` 走 `scripts/tauri-run.mjs`，会从 Visual Studio Build Tools
-里找到 CMake 并设置 `CMAKE_POLICY_VERSION_MINIMUM=3.5`（libopus 的 CMakeLists 还是 3.1）。
-直接跑 `cargo check` / `cargo test` 时如果报「找不到 cmake」或「Unable to find libclang」，
-需要手动补齐两个环境变量（本机 VS 在 **F 盘**，`vswhere -latest` 解析到的是
+里找到 CMake 并设置 `CMAKE_POLICY_VERSION_MINIMUM=3.5`（libopus 的 CMakeLists 还是 3.1），
+同时把 `cl.exe`（编译火山 shim）与 `rc.exe`（tauri-build 写资源）补进 `PATH`。
+直接跑 `cargo check` / `cargo test` 时如果报「找不到 cmake」或 `RC.EXE`，
+需要手动补齐环境变量（本机 VS 在 **F 盘**，`vswhere -latest` 解析到的是
 `Visual Studio/18/BuildTools`，只在 C 盘找会落空）：
 
 ```bash
 export CMAKE="F:/Program Files (x86)/Microsoft Visual Studio/18/BuildTools/Common7/IDE/CommonExtensions/Microsoft/CMake/CMake/bin/cmake.exe"
 export CMAKE_POLICY_VERSION_MINIMUM=3.5
-export LIBCLANG_PATH="C:/Users/<you>/AppData/Roaming/Python/Python310/site-packages/clang/native"
+export PATH="C:/Program Files (x86)/Windows Kits/10/bin/10.0.26100.0/x64:/f/Program Files (x86)/Microsoft Visual Studio/18/BuildTools/VC/Tools/MSVC/14.50.35717/bin/HostX64/x64:$PATH"
 ```
+
+（`aec-rs-sys` 已删除，**不再需要 libclang**。）
 
 完整工具链说明与报错处置见 [docs/PACKAGING.md](docs/PACKAGING.md)。
 
@@ -70,6 +75,7 @@ export LIBCLANG_PATH="C:/Users/<you>/AppData/Roaming/Python/Python310/site-packa
 export PATH="/f/dev/cargo/bin:$PATH"
 export RUSTUP_HOME="F:/dev/rustup"
 export CARGO_HOME="F:/dev/cargo"
+export RAYSPEAK_VOLC_APPID="<你的测试 AppId>"   # 仅本地环境变量，不入库
 cd src-tauri && cargo check
 ```
 
@@ -99,8 +105,12 @@ src/
 
 src-tauri/
   src/lib.rs           Tauri 命令、Bridge、事件、快照循环、头像/图标/文件传输
-  src/audio.rs         原生麦克风采集 + SpeexDSP/RNNoise + Opus 编码
+  src/audio/           采集服务：capture（volc/webview）、process、gate、encode、stats
+  src/audio_volc.rs    veRTC DLL 定位与 libloading/shim 声明
+  src/micdiag.rs       --mic-diag / --mic-scan（走 veRTC 采集）
   src/share/           屏幕共享：房间派生、EasyTier 生命周期、STUN、信令 mesh、WGC 采集
+  shim/volc_audio.cc   veRTC 内部采集的 C++ 薄封装（不带 SDK 时不编译）
+  volc-sdk/            编译期头文件/导入库（npm run volc:fetch 生成，不入库）
   vendor/tsclient-rs/  带最小补丁的 tsclient-rs 0.2.7（见下）
   tauri.conf.json      窗口、深链 scheme、打包配置
   Cargo.toml           `[patch.crates-io]` 指向 vendor 副本
@@ -185,25 +195,31 @@ TeamSpeak 服务器
     早期那套「WASAPI 原生播放（`nativeAudio` / 原生输出设备）」已经删除——
     不要再加回来：它没有播放参考信号，AEC 不收敛，还额外引入设备时钟漂移。
     设置页也不再显示「播放管线」卡片，只保留扬声器音量 / 输出设备 / 测试音。
-18. **原生采集（`nativeMic`）默认关闭，但有自动回退**：开启后 `useVoice` 不再
-    `getUserMedia`，Rust 用 SpeexDSP（`aec-rs-sys`）做 NS/AGC（**不启用 AEC**，
-    因为没有播放参考）、自建 VAD/PTT 门控与门控/RNNoise 降噪，
-    编码后由 tick 线程在 `Worker` 锁外 `Client::send_voice`。
-    采集支持任意设备采样率（`pick_input_config` 优先 48k，其次 44.1k，
-    再由 `resample_into` 线性插值拉回 48 kHz）；**时钟漂移用 ±0.5% 的重采样步进
-    伺服修正**（`trim = clamp((occupancy-target)/target*0.05, ±0.005)`），
-    不要退回「直接丢掉一整块样本」——那会造成波形断裂，听起来就是「咔哒/电流声」。
-    打不开时前端会自动回退 WebView 采集（`nativeMicActive`），不需要用户手动关开关。
-    **设备选择必须同时存 `nativeInput`**：浏览器只给 deviceId，cpal 只认设备名，
-    选择设备时要把 label 写进 `settings.nativeInput`（配置档字段），
-    Rust 找不到指定设备时**直接报错**，绝不悄悄回落到系统默认——否则用户会以为切换生效了。
-    设置页的本地测试/校准/检测/授权会自己开麦克风，先用 `onAudioTestHold`
-    让原生采集释放设备（并等 ~260ms 的 IPC + 防抖），否则两路会抢同一支麦克风。
-    构建时需要 `libclang`（bindgen），`tauri-run.mjs` 会自动探测 pip 的 `libclang.dll`。
-19. **音频配置档（`audioProfiles`）是音频设置的唯一持久化形态**：21 个音频字段
+18. **音频是「Rust 采集服务 + 前端播放」两段式，只有两级采集**：
+    默认后端是火山 veRTC（`src-tauri/src/audio/capture/volc.rs`），失败自动回退
+    `webview`（前端 `getUserMedia` + AudioWorklet 切 960 样本，经
+    `audio_push_frame` 把 f32/base64 交给 Rust）。**门控、编码、`Client::send_voice`
+    两条链路共用**，不要在 `useVoice.ts` 里重新加编码器或 VAD——那会让两条链路语义分叉。
+    - `AudioService` 只有一个后台线程，配置走命令通道；`send_voice` 必须在锁外调用。
+    - veRTC 设备 ID 存 `nativeInput`，浏览器 deviceId 存 `inputDevice`，选择时同时绑定；
+      Rust 找不到指定设备时直接报错，绝不悄悄回落系统默认。
+    - AI 降噪只能用于 veRTC **内部采集**（外部推帧时 AI 档输出数字静音），
+      所以 `cpal` 已整体删除；不要再把它加回来。
+    - 设置页的本地测试/校准/检测会先 `onAudioTestHold` 让服务停采集（等 ~260 ms），
+      否则两套采集会抢同一支麦克风，还会撞上「SDK 全局单例」。
+    - 火山 SDK 不在仓库里：`npm run volc:fetch` 生成 `resources/volc/` 与
+      `volc-sdk/`（都不入库）。运行期用 `LOAD_WITH_ALTERED_SEARCH_PATH` 从
+      `resources/volc` 加载 DLL，构建期用 `/DELAYLOAD:VolcEngineRTC.dll`
+      （缺 DLL 时进程仍能启动并回退）。`VolcEngineRTC.dll` 还静态依赖
+      `openh264-4.dll`，少一个就会报 `0x8007007E`。
+    - AppId 只从 `RAYSPEAK_VOLC_APPID` 或 `resources/volc/appid.txt` 读取，
+      不写进代码/文档/日志；`--audio-status` 会分别报告 compiled / dllLoaded / appId。
+    - `shim/volc_audio.cc` 里的中文注释必须用 `/utf-8` 编译，否则 MSVC 按 GBK
+      解析会吞掉换行，报一堆莫名其妙的语法错误。
+19. **音频配置档（`audioProfiles`）是音频设置的唯一持久化形态**：22 个音频字段
     会即时写回当前配置档（`App.tsx` 的 `updateSettings` + `captureAudioProfile`），
     切换配置档走 `audioProfilePatch`。新增音频设置项时必须同步加进
-    `AUDIO_PROFILE_KEYS`，否则它不会随配置档保存。
+    `AUDIO_PROFILE_KEYS`（例如 `captureBackend` / `ansMode`），否则它不会随配置档保存。
 20. **个人简介必须用 `clientedit`**：`clientupdate` 只接受昵称/静音/头像等字段，
     传 `client_description` 不会报错但也完全不生效。正确写法是
     `clientedit clid=<self> client_description=...`（权限
@@ -320,6 +336,7 @@ vendor 补丁需要随 crate 升级维护、屏幕共享无中继树。
 npm run typecheck
 npm run audio:check
 npm run easytier:fetch   # 首次构建/打包前
+npm run volc:fetch       # 首次构建/打包前（音频 AI 降噪）
 cd src-tauri && cargo test --lib && cargo check
 npm run app:build
 ```
