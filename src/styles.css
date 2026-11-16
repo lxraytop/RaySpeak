@@ -2708,6 +2708,27 @@ textarea::placeholder {
   padding: 10px 0 12px;
 }
 
+.audio-advanced {
+  margin-top: 6px;
+  padding-top: 4px;
+  border-top: 1px solid var(--line);
+}
+.audio-advanced > summary {
+  padding: 4px 0;
+  color: var(--ink-3);
+  font-size: 11px;
+  cursor: pointer;
+  list-style: none;
+}
+.audio-advanced > summary::-webkit-details-marker {
+  display: none;
+}
+.audio-advanced-actions {
+  display: flex;
+  justify-content: flex-end;
+  padding: 2px 0 8px;
+}
+
 /* switch */
 
 .switch {

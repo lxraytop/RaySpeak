@@ -226,10 +226,10 @@ TeamSpeak 服务器
       不写进代码/文档/日志；`--audio-status` 会分别报告 compiled / dllLoaded / appId。
     - `shim/volc_audio.cc` 里的中文注释必须用 `/utf-8` 编译，否则 MSVC 按 GBK
       解析会吞掉换行，报一堆莫名其妙的语法错误。
-19. **音频配置档（`audioProfiles`）是音频设置的唯一持久化形态**：16 个音频字段
+19. **音频配置档（`audioProfiles`）是音频设置的唯一持久化形态**：19 个音频字段
     会即时写回当前配置档（`App.tsx` 的 `updateSettings` + `captureAudioProfile`），
     切换配置档走 `audioProfilePatch`。新增音频设置项时必须同步加进
-    `AUDIO_PROFILE_KEYS`（例如 `denoise`），否则它不会随配置档保存。
+    `AUDIO_PROFILE_KEYS`（例如 `denoiseMix` / `dfnAttenDb`），否则它不会随配置档保存。
 20. **个人简介必须用 `clientedit`**：`clientupdate` 只接受昵称/静音/头像等字段，
     传 `client_description` 不会报错但也完全不生效。正确写法是
     `clientedit clid=<self> client_description=...`（权限

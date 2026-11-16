@@ -18,6 +18,12 @@ export interface AudioProfile {
   name: string
   /** 本地降噪方式；veRTC AINS 未进房时不生效，改用本地处理器 */
   denoise: DenoiseMode
+  /** 干湿比 0..100，100 = 全降噪 */
+  denoiseMix: number
+  /** DFN 最大衰减（dB），100 = 不限制 */
+  dfnAttenDb: number
+  /** DFN 后置滤波 */
+  dfnPostFilter: boolean
   // veRTC 的设备 ID；选择设备时同步写这里。
   nativeInput: string
   outputDevice: string
@@ -38,6 +44,9 @@ export interface AudioProfile {
 
 export const AUDIO_PROFILE_KEYS: Array<keyof AudioProfile> = [
   'denoise',
+  'denoiseMix',
+  'dfnAttenDb',
+  'dfnPostFilter',
   'nativeInput',
   'outputDevice',
   'inputVolume',
@@ -131,6 +140,9 @@ export interface Settings {
   nativeInput: string
   outputDevice: string
   denoise: DenoiseMode
+  denoiseMix: number
+  dfnAttenDb: number
+  dfnPostFilter: boolean
   inputVolume: number
   outputVolume: number
   inputMode: 'vad' | 'ptt' | 'open'
@@ -250,6 +262,9 @@ export const defaultSettings: Settings = {
   nativeInput: '',
   outputDevice: '',
   denoise: 'rnnoise',
+  denoiseMix: 100,
+  dfnAttenDb: 100,
+  dfnPostFilter: true,
   inputVolume: 100,
   outputVolume: 100,
   inputMode: 'vad',
@@ -358,11 +373,18 @@ function normalizeDenoise(value: unknown): DenoiseMode {
   return value === 'off' || value === 'dfn' ? value : 'rnnoise'
 }
 
+function clampNumber(value: unknown, min: number, max: number, fallback: number) {
+  return Number.isFinite(value) ? Math.max(min, Math.min(max, Number(value))) : fallback
+}
+
 /** 保证至少有一套配置，并且 activeProfileId 指向存在的配置。 */
 export function ensureProfiles(settings: Settings): Settings {
   const migrate = (profile: AudioProfile): AudioProfile => ({
     ...profile,
     denoise: normalizeDenoise(profile.denoise),
+    denoiseMix: clampNumber(profile.denoiseMix, 0, 100, defaultSettings.denoiseMix),
+    dfnAttenDb: clampNumber(profile.dfnAttenDb, 6, 100, defaultSettings.dfnAttenDb),
+    dfnPostFilter: profile.dfnPostFilter !== false,
     nativeInput: typeof profile.nativeInput === 'string' ? profile.nativeInput : '',
   })
   if (settings.audioProfiles.length > 0) {
@@ -424,6 +446,9 @@ export function loadSettings(): Settings {
       ...defaultSettings,
       ...parsed,
       denoise: normalizeDenoise(parsed.denoise),
+      denoiseMix: clampNumber(parsed.denoiseMix, 0, 100, defaultSettings.denoiseMix),
+      dfnAttenDb: clampNumber(parsed.dfnAttenDb, 6, 100, defaultSettings.dfnAttenDb),
+      dfnPostFilter: parsed.dfnPostFilter !== false,
       nativeInput: typeof parsed.nativeInput === 'string' ? parsed.nativeInput : '',
       outputDevice:
         (legacyDevice(parsed.outputDevice) as string) ?? defaultSettings.outputDevice,

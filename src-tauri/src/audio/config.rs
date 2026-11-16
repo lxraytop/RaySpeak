@@ -32,6 +32,14 @@ fn default_denoise() -> String {
     "rnnoise".to_string()
 }
 
+fn default_mix() -> f32 {
+    1.0
+}
+
+fn default_atten_db() -> f32 {
+    100.0
+}
+
 fn default_preroll() -> u32 {
     120
 }
@@ -68,9 +76,17 @@ pub struct AudioConfig {
     pub stereo: bool,
     #[serde(default = "default_true")]
     pub high_pass: bool,
-    /// off | rnnoise | dfn（dfn 预留）
+    /// off | rnnoise | dfn
     #[serde(default = "default_denoise")]
     pub denoise: String,
+    /// 降噪干湿比：1.0 全降噪，0.0 直通
+    #[serde(default = "default_mix")]
+    pub denoise_mix: f32,
+    /// DFN 最大衰减（dB）；>= 100 不限制
+    #[serde(default = "default_atten_db")]
+    pub dfn_atten_db: f32,
+    #[serde(default = "default_true")]
+    pub dfn_post_filter: bool,
     /// 开闸前补发多少毫秒的缓存音频
     #[serde(default = "default_preroll")]
     pub preroll_ms: u32,
@@ -92,6 +108,9 @@ impl Default for AudioConfig {
             stereo: false,
             high_pass: true,
             denoise: default_denoise(),
+            denoise_mix: default_mix(),
+            dfn_atten_db: default_atten_db(),
+            dfn_post_filter: true,
             preroll_ms: default_preroll(),
         }
     }
@@ -119,6 +138,8 @@ impl AudioConfig {
             "dfn" => "dfn".to_string(),
             _ => "rnnoise".to_string(),
         };
+        self.denoise_mix = self.denoise_mix.clamp(0.0, 1.0);
+        self.dfn_atten_db = self.dfn_atten_db.clamp(0.0, 100.0);
         self.preroll_ms = self.preroll_ms.clamp(0, 400);
         self
     }

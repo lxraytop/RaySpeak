@@ -117,8 +117,8 @@ Rust 侧可为 `build_snapshot`、`server_info_from_properties`、
   （DFN 的 30 ms 与 ~2.5% 单核来自上游基准，需本地复核）。
 - **打包后资源路径**：NSIS 安装包的 `resources/volc` 定位已按 Tauri
   resource dir 实现，但未在安装版本上验证。
-- **降噪参数**：DFN 的衰减上限（`set_atten_lim`）与后置滤波未暴露给用户；
-  可在「强降噪」档提供强度选择。
+- **降噪参数**：已暴露干湿比、DFN 最大衰减与后置滤波开关；后置滤波强度
+  （`post_filter_beta`，当前固定 0.02）尚未暴露，若听感需要可再加。
 - **安装包体积**：内嵌 DFN 模型与 tract 使 NSIS 从 37 MiB 增至 49 MiB；
   若在意体积，可评估 `[profile.release] strip` / LTO。
 - **弱网**：按丢包率动态调码率与 FEC；音乐模式更高码率立体声。

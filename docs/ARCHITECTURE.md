@@ -234,6 +234,8 @@ VolcCapture ─► ProcessorChain(高通) ─► VoiceGate ─► Encoder ─►
   `process/dfn.rs` 用 `deep-filter-rt`（DeepFilterNet3，模型内嵌、tract 纯 Rust 推理），
   480 点一跳，输出相对输入延迟 30 ms，release 约 2.5% 单核，稳态噪声抑制明显更强。
   链序 高通 → 降噪 → 门控 → 编码；`denoise` 取 `off` / `rnnoise` / `dfn`。
+  两种模型共用干湿比（`denoiseMix`）；DFN 另有最大衰减（`dfnAttenDb`）与
+  后置滤波（`dfnPostFilter`），运行中经 `Processor::set_params` 更新，不重建模型。
   DFN 模型解析失败时直通，不中断语音。
 - **失败即静音**：SDK 缺失、AppId 缺失、设备被独占时采集直接失败，
   错误写入 `audio_stats.error` / `audio_status.error`，设置页诊断卡显示原因；

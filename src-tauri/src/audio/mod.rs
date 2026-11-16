@@ -29,7 +29,7 @@ use gate::{GateConfig, GateMode, VoiceGate};
 use process::dfn::DfnProcessor;
 use process::filters::HighPass;
 use process::rnnoise::RnNoiseProcessor;
-use process::Chain;
+use process::{Chain, DenoiseParams};
 pub use stats::{AudioStats, AudioStatus};
 
 pub use capture::DeviceInfo as AudioDevice;
@@ -257,10 +257,19 @@ impl EngineState {
         if chain_changed || self.chain.is_empty() {
             self.chain = self.build_chain();
         }
+        self.chain.set_params(self.denoise_params());
         if gate_changed {
             self.gate.configure(self.gate_config());
         }
         self.update_stats();
+    }
+
+    fn denoise_params(&self) -> DenoiseParams {
+        DenoiseParams {
+            mix: self.config.denoise_mix,
+            atten_db: self.config.dfn_atten_db,
+            post_filter: self.config.dfn_post_filter,
+        }
     }
 
     fn gate_config(&self) -> GateConfig {

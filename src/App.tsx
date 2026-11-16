@@ -2169,6 +2169,9 @@ export default function App() {
           stereo: settings.musicMode,
           highPass: settings.highPass,
           denoise: settings.denoise,
+          denoiseMix: Math.max(0, Math.min(1, settings.denoiseMix / 100)),
+          dfnAttenDb: settings.dfnAttenDb,
+          dfnPostFilter: settings.dfnPostFilter,
         })
         .catch(() => {})
     }, 120)
@@ -2191,6 +2194,9 @@ export default function App() {
     settings.frameSize,
     settings.highPass,
     settings.denoise,
+    settings.denoiseMix,
+    settings.dfnAttenDb,
+    settings.dfnPostFilter,
   ])
 
   useEffect(() => {

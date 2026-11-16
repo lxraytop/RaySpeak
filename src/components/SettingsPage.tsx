@@ -1009,15 +1009,8 @@ export function SettingsPage({
 
           {section === 'audio' && (
             <>
-              <SetCard
-                title="配置档"
-                desc="保存多套音频配置（会议 / 游戏 / 音乐 / 外放），换场景一键切换；修改会即时写回当前配置"
-              >
-                <SettingRow
-                  title="当前配置"
-                  desc="切换会立即应用设备、增益、处理与编码参数"
-                  vertical
-                >
+              <SetCard title="配置档" desc="保存多套配置，修改即时写回当前配置">
+                <SettingRow title="当前配置" vertical>
                   <div className="profile-row">
                     <Select
                       value={settings.activeProfileId}
@@ -1082,11 +1075,8 @@ export function SettingsPage({
                 )}
               </SetCard>
 
-              <SetCard
-                title="麦克风"
-                desc="设备、增益与电平都来自同一条 veRTC 采集链路；自听也是这支麦克风"
-              >
-                <SettingRow title="输入设备" desc="由 veRTC 枚举；切换后立即重建采集">
+              <SetCard title="麦克风">
+                <SettingRow title="输入设备" desc="切换后立即重建采集">
                   <Select
                     value={settings.nativeInput}
                     options={volcOptions}
@@ -1149,10 +1139,8 @@ export function SettingsPage({
                   </span>
                 </div>
                 <p className="set-note">
-                  「校准底噪」用同一支麦克风采集 1.8 秒，取 20% 分位电平作为环境底噪
-                  （当前 {settings.noiseFloorDb} dBFS），自动阈值 = 底噪 + 9 dB
-                  （{autoVadThreshold(settings.noiseFloorDb)} dBFS）。
-                  自听会走扬声器，建议戴耳机以免啸叫。
+                  校准取 1.8 秒底噪（当前 {settings.noiseFloorDb} dBFS），
+                  自动阈值 = 底噪 + 9 dB。自听建议戴耳机。
                 </p>
                 {monitorRequested && monitorDb !== null && monitorDb < -60 && (
                   <p className="set-note warn">
@@ -1190,21 +1178,14 @@ export function SettingsPage({
                       )
                     })}
                     <p className="set-note">
-                      每个设备打开 0.8 秒（走火山采集）；无信号通常是系统未授权、
-                      耳机物理静音开关，或被其他程序独占。
+                      每个设备打开 0.8 秒；无信号多为未授权或被其他程序独占。
                     </p>
                   </div>
                 )}
               </SetCard>
 
-              <SetCard
-                title="降噪与处理"
-                desc="降噪在本地 Rust 处理链完成；自听与发送走同一条链"
-              >
-                <SettingRow
-                  title="降噪方式"
-                  desc="DeepFilterNet3 抑制更干净但多 30 ms 延迟；音乐模式会自动跳过"
-                >
+              <SetCard title="降噪与处理">
+                <SettingRow title="降噪方式" desc="DFN 更强，但多 30 ms 延迟">
                   <Select
                     value={settings.denoise}
                     options={[
@@ -1217,24 +1198,67 @@ export function SettingsPage({
                     }
                   />
                 </SettingRow>
-                <SettingRow
-                  title="高通滤波"
-                  desc="80 Hz 以下整体切除，去掉桌面震动、空调与手持噪声"
-                >
+                <SettingRow title="高通滤波" desc="切除 80 Hz 以下的震动与低频噪声">
                   <Switch
                     checked={settings.highPass}
                     onChange={(value) => onChange({ highPass: value })}
                   />
                 </SettingRow>
-                <p className="set-note">
-                  veRTC 的 AINS 只在进房链路上生效，本应用不进房（不产生 RTC 时长），
-                  因此降噪改用本地的 RNNoise / DeepFilterNet3。
-                  顺序：高通 → 降噪 → 门控 → 编码；回声消除/自动增益仍由 veRTC 采集侧处理。
-                </p>
+                {settings.denoise !== 'off' && (
+                  <details className="audio-advanced">
+                    <summary>高级设置</summary>
+                    <SettingRow title="降噪强度" desc="越低保留越多原声">
+                      <Slider
+                        value={settings.denoiseMix}
+                        min={0}
+                        max={100}
+                        suffix="%"
+                        onChange={(value) => onChange({ denoiseMix: value })}
+                      />
+                    </SettingRow>
+                    {settings.denoise === 'dfn' && (
+                      <>
+                        <SettingRow
+                          title="最大衰减"
+                          desc="限制降噪幅度，避免人声发闷；100 = 不限制"
+                        >
+                          <Slider
+                            value={settings.dfnAttenDb}
+                            min={6}
+                            max={100}
+                            suffix=" dB"
+                            onChange={(value) => onChange({ dfnAttenDb: value })}
+                          />
+                        </SettingRow>
+                        <SettingRow title="后置滤波" desc="进一步压低残留噪声">
+                          <Switch
+                            checked={settings.dfnPostFilter}
+                            onChange={(value) => onChange({ dfnPostFilter: value })}
+                          />
+                        </SettingRow>
+                      </>
+                    )}
+                    <div className="audio-advanced-actions">
+                      <button
+                        className="small-btn ghost"
+                        onClick={() =>
+                          onChange({
+                            denoiseMix: defaultSettings.denoiseMix,
+                            dfnAttenDb: defaultSettings.dfnAttenDb,
+                            dfnPostFilter: defaultSettings.dfnPostFilter,
+                          })
+                        }
+                      >
+                        <RotateCcw size={13} strokeWidth={2} />
+                        重置
+                      </button>
+                    </div>
+                  </details>
+                )}
               </SetCard>
 
-              <SetCard title="扬声器" desc="本机播放音量与设备自检">
-                <SettingRow title="扬声器音量" desc="仅影响本机播放，不改变他人音量">
+              <SetCard title="扬声器">
+                <SettingRow title="扬声器音量" desc="仅影响本机播放">
                   <Slider
                     value={settings.outputVolume}
                     min={0}
@@ -1255,11 +1279,11 @@ export function SettingsPage({
                     <Volume2 size={13} strokeWidth={2} />
                     测试扬声器
                   </button>
-                  <span className="set-note">三段测试音走所选输出设备，用于确认声道与音量</span>
+                  <span className="set-note">三段音走所选输出设备</span>
                 </div>
               </SetCard>
 
-              <SetCard title="输入方式" desc="VAD 自动检测人声，PTT 按下按键才发送">
+              <SetCard title="输入方式">
                 <SettingRow title="模式">
                   <Segmented
                     value={settings.inputMode}
@@ -1273,10 +1297,7 @@ export function SettingsPage({
                 </SettingRow>
                 {settings.inputMode === 'vad' && (
                   <>
-                    <SettingRow
-                      title="灵敏度"
-                      desc="自动模式按环境底噪推导阈值，说话时阈值不会跟着人声爬升"
-                    >
+                    <SettingRow title="灵敏度" desc="自动模式按环境底噪推导阈值">
                       <Segmented
                         value={settings.inputSensitivity}
                         options={[
@@ -1322,14 +1343,13 @@ export function SettingsPage({
                 )}
                 {settings.inputMode === 'open' && (
                   <p className="set-note">
-                    常开模式下只要未静音就会持续发送，适合音乐或直播；
-                    建议同时绑定静音热键，避免环境音全程外泄。
+                    常开时未静音就持续发送，建议同时绑定静音热键。
                   </p>
                 )}
               </SetCard>
 
-              <SetCard title="编码与网络" desc="上行质量与抗抖动；一般保持默认即可">
-                <SettingRow title="质量" desc="语音最省带宽，音乐模式启用立体声与更高码率">
+              <SetCard title="编码与网络">
+                <SettingRow title="质量" desc="音乐模式启用立体声与更高码率">
                   <Segmented
                     value={qualityPreset}
                     options={[
@@ -1346,7 +1366,7 @@ export function SettingsPage({
                     }}
                   />
                 </SettingRow>
-                <SettingRow title="语音码率" desc="上行带宽占用，频道上限以服务器为准">
+                <SettingRow title="语音码率" desc="上行带宽；频道上限以服务器为准">
                   <Slider
                     value={settings.bitrate}
                     min={16}
@@ -1368,7 +1388,7 @@ export function SettingsPage({
                     onChange={(value) => onChange({ frameSize: Number(value) })}
                   />
                 </SettingRow>
-                <SettingRow title="抖动缓冲" desc="网络波动大时增大缓冲以减少断音">
+                <SettingRow title="抖动缓冲" desc="网络波动大时适当增大">
                   <Slider
                     value={settings.jitterBuffer}
                     min={20}
@@ -1378,7 +1398,7 @@ export function SettingsPage({
                     onChange={(value) => onChange({ jitterBuffer: value })}
                   />
                 </SettingRow>
-                <SettingRow title="延迟策略" desc="低延迟优先 / 均衡 / 稳定优先">
+                <SettingRow title="延迟策略">
                   <Segmented
                     value={settings.latencyMode}
                     options={[
@@ -1391,10 +1411,7 @@ export function SettingsPage({
                 </SettingRow>
               </SetCard>
 
-              <SetCard
-                title="采集诊断"
-                desc="Rust 采集服务上报；用于判断设备与链路是否稳定"
-              >
+              <SetCard title="采集诊断">
                 <div className="perm-row">
                   <span>采集引擎</span>
                   <span
@@ -1441,8 +1458,8 @@ export function SettingsPage({
                   </strong>
                 </div>
                 <p className="set-note">
-                  发送帧数只在已连接且开闸时增长；输入溢出持续增长说明后处理跟不上
-                  10 ms 采集节奏，可降低降噪档位。
+                  发送帧数只在已连接且开闸时增长；输入溢出持续增长说明后处理跟不上，
+                  可降低降噪强度或改用 RNNoise。
                 </p>
               </SetCard>
             </>

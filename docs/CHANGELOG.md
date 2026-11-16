@@ -66,6 +66,12 @@ TeamSpeak 协议、`Client::send_voice` 的包格式与调用时序、屏幕共�
   8 kHz 以上（齿音、气声），暂不引入。
 - 配置字段 `ansMode` → `denoise`（`off` / `rnnoise` / `dfn`）；
   设置页改为「降噪方式」下拉，诊断卡显示当前降噪。
+- 新增降噪高级设置（默认折叠、可一键重置）：两种模型共用干湿比 `denoiseMix`，
+  DFN 额外提供最大衰减 `dfnAttenDb`（6–100 dB）与后置滤波 `dfnPostFilter`；
+  参数经 `Processor::set_params` 实时更新，不重建 DFN 模型。
+  三个字段都进入音频配置档（`AUDIO_PROFILE_KEYS` 现为 19 项）。
+- 精简音频设置页文案：删除 AINS/进房等实现说明，卡片副标题与提示只保留
+  会影响操作的短句。
 
 ### 设置与配置
 
@@ -97,8 +103,9 @@ TeamSpeak 协议、`Client::send_voice` 的包格式与调用时序、屏幕共�
   未作用于采集回调（结论见「降噪」一节）。
 - 重命名 `VolcEngineRTC.dll` 后冷启动：`--audio-status` 报错但不崩溃；
   移除回退后表现为「麦克风不可用」，进程与播放不受影响。
-- 移除浏览器采集 + 改用本地降噪后：`npm run typecheck`、`cargo test --lib`（39 项）通过；
-  降噪单测覆盖帧长/静音/稳态噪声衰减（RNNoise 约 −6 dB，DFN 白噪声 ≥17 dB）；
+- 移除浏览器采集 + 改用本地降噪后：`npm run typecheck`、`cargo test --lib`（41 项）通过；
+  降噪单测覆盖帧长/静音/稳态噪声衰减（RNNoise 约 −6 dB，DFN 白噪声 ≥17 dB）
+  与 `denoiseMix = 0` 直通；设置页高级设置默认折叠、DFN 参数与重置在演示模式验证；
   设置页在 `?screen=settings&section=audio&demo=1` 下只剩 veRTC 设备/降噪方式/高通，
   无残留的浏览器选项；自听/校准与发送共用同一设备（`ts://mic-monitor`）。
 - `npm run app:build` 成功（release 8m35s；NSIS 包 49.32 MiB——内嵌 DFN 模型与

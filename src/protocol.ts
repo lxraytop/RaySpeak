@@ -135,6 +135,11 @@ export interface AudioConfig {
   stereo: boolean
   highPass: boolean
   denoise: 'off' | 'rnnoise' | 'dfn'
+  /** 0..1 干湿比 */
+  denoiseMix: number
+  /** DFN 最大衰减（dB），100 = 不限制 */
+  dfnAttenDb: number
+  dfnPostFilter: boolean
 }
 
 export interface NativeAudioClientStats {

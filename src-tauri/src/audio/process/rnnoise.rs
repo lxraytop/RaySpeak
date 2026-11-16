@@ -5,7 +5,7 @@
 
 use nnnoiseless::DenoiseState;
 
-use super::Processor;
+use super::{DenoiseParams, Processor};
 use crate::audio::capture::Frame;
 
 const BLOCK: usize = 480;
@@ -14,6 +14,7 @@ const SCALE: f32 = 32768.0;
 pub struct RnNoiseProcessor {
     state: Box<DenoiseState<'static>>,
     pending: Vec<f32>,
+    mix: f32,
 }
 
 impl RnNoiseProcessor {
@@ -21,12 +22,14 @@ impl RnNoiseProcessor {
         Self {
             state: DenoiseState::new(),
             pending: Vec::with_capacity(BLOCK * 4),
+            mix: 1.0,
         }
     }
 }
 
 impl Processor for RnNoiseProcessor {
     fn process(&mut self, frame: &mut Frame) {
+        let dry = (self.mix < 0.999).then(|| frame.pcm.clone());
         self.pending.extend_from_slice(&frame.pcm);
         let blocks = self.pending.len() / BLOCK;
         if blocks == 0 {
@@ -53,7 +56,17 @@ impl Processor for RnNoiseProcessor {
             output.resize(frame.pcm.len(), 0.0);
         }
         output.truncate(frame.pcm.len());
+        if let Some(dry) = dry {
+            let wet = self.mix;
+            for (out, input) in output.iter_mut().zip(dry.iter()) {
+                *out = *out * wet + *input * (1.0 - wet);
+            }
+        }
         frame.pcm = output;
+    }
+
+    fn set_params(&mut self, params: DenoiseParams) {
+        self.mix = params.mix.clamp(0.0, 1.0);
     }
 }
 
@@ -92,6 +105,19 @@ mod tests {
             last = input.pcm;
         }
         assert!(rms(&last) < 1e-4);
+    }
+
+    #[test]
+    fn zero_mix_passes_the_dry_signal() {
+        let mut processor = RnNoiseProcessor::new();
+        processor.set_params(DenoiseParams {
+            mix: 0.0,
+            ..DenoiseParams::default()
+        });
+        let pcm: Vec<f32> = (0..960).map(|i| (i as f32 * 0.05).sin() * 0.3).collect();
+        let mut input = frame(pcm.clone());
+        processor.process(&mut input);
+        assert_eq!(input.pcm, pcm);
     }
 
     #[test]

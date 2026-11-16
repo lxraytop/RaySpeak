@@ -9,16 +9,21 @@
 use deep_filter_rt::tract::{DfParams, DfTract, RuntimeParams};
 use ndarray::Array2;
 
-use super::Processor;
+use super::{DenoiseParams, Processor};
 use crate::audio::capture::Frame;
 
 const BLOCK: usize = 480;
+/// 与 deep-filter-rt 的 `RuntimeParams` 默认值一致。
+const POST_FILTER_BETA: f32 = 0.02;
 
 pub struct DfnProcessor {
     model: Option<DfTract>,
     pending: Vec<f32>,
     noisy: Array2<f32>,
     enhanced: Array2<f32>,
+    mix: f32,
+    atten_db: f32,
+    post_filter: bool,
 }
 
 impl DfnProcessor {
@@ -30,6 +35,9 @@ impl DfnProcessor {
             pending: Vec::with_capacity(BLOCK * 2),
             noisy: Array2::zeros((1, BLOCK)),
             enhanced: Array2::zeros((1, BLOCK)),
+            mix: 1.0,
+            atten_db: 100.0,
+            post_filter: true,
         }
     }
 }
@@ -52,7 +60,16 @@ impl Processor for DfnProcessor {
                 noisy.copy_from_slice(chunk);
             }
             match model.process(self.noisy.view(), self.enhanced.view_mut()) {
-                Ok(_) => output.extend(self.enhanced.iter().copied()),
+                Ok(_) => {
+                    if self.mix >= 0.999 {
+                        output.extend(self.enhanced.iter().copied());
+                    } else {
+                        let wet = self.mix;
+                        for (enhanced, dry) in self.enhanced.iter().zip(chunk) {
+                            output.push(*enhanced * wet + *dry * (1.0 - wet));
+                        }
+                    }
+                }
                 Err(_) => output.extend_from_slice(chunk),
             }
         }
@@ -63,6 +80,16 @@ impl Processor for DfnProcessor {
         }
         output.truncate(frame.pcm.len());
         frame.pcm = output;
+    }
+
+    fn set_params(&mut self, params: DenoiseParams) {
+        self.mix = params.mix.clamp(0.0, 1.0);
+        self.atten_db = params.atten_db.clamp(0.0, 100.0);
+        self.post_filter = params.post_filter;
+        if let Some(model) = self.model.as_mut() {
+            model.set_atten_lim(self.atten_db);
+            model.set_pf_beta(if self.post_filter { POST_FILTER_BETA } else { 0.0 });
+        }
     }
 }
 
@@ -110,6 +137,19 @@ mod tests {
             last = input.pcm;
         }
         assert!(rms(&last) < 1e-4);
+    }
+
+    #[test]
+    fn zero_mix_passes_the_dry_signal() {
+        let mut processor = DfnProcessor::new();
+        processor.set_params(DenoiseParams {
+            mix: 0.0,
+            ..DenoiseParams::default()
+        });
+        let pcm: Vec<f32> = (0..960).map(|i| (i as f32 * 0.05).sin() * 0.3).collect();
+        let mut input = frame(pcm.clone());
+        processor.process(&mut input);
+        assert_eq!(input.pcm, pcm);
     }
 
     #[test]
