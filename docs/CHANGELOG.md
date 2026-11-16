@@ -62,12 +62,16 @@ TeamSpeak 协议、`Client::send_voice` 的包格式与调用时序、屏幕共�
 - 重命名 `VolcEngineRTC.dll` 后冷启动：`--audio-status` 报错但不崩溃（回退路径生效）。
 - `npm run typecheck`、`npm run audio:check`（8/8）、`cargo test --lib`（33 项）、
   `npm run build` 通过。
+- `npm run app:build` 成功（release 3m12s；NSIS 包 36.8 MiB）。
+  `target/release/rayspeak.exe --audio-status` 在「exe 同目录放 `volc/`」的安装布局下
+  返回 `{"compiled":true,"dllLoaded":true,"appId":false}`——AppId 缺失时只降级，
+  不影响启动。
 
 ### 尚未完成
 
 - 双机 + 真实服务器的人工听感验收（S0 基线未录：需要真人对着麦克风录安静/键盘/外放三类样本）。
 - 采集到 `send_voice` 的 P95 延迟、连续 2 h 稳定性、单核 CPU 占用未实测。
-- 打包安装包后的 `resources/volc` 路径未验证（`app:build` 未在本批次执行）。
+- NSIS 包未实际安装到其他目录验证（当前只验证了与安装一致的 exe+`volc/` 布局）。
 
 ## 0.3.0 · 分支 `feat/screen-share-easytier` · 屏幕共享（EasyTier + WebRTC）
 

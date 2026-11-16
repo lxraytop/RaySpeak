@@ -41,7 +41,9 @@
 - 文件：列出、上传、下载、删除频道文件（系统文件对话框选择路径）
 - 统计：`serverrequestconnectioninfo` 轮询延迟，显示在标题栏与房间头部
 - 语音：WebCodecs Opus 编解码 + WebAudio
-  - 麦克风采集 → AudioWorklet 20 ms 分帧 → Opus 编码 → `send_voice_data`
+  - 采集走火山 veRTC 内部采集（可选 AI 降噪 AINS 0–4 档），
+    回调入 ringbuf 后在 Rust 侧分帧/门控/Opus 编码 → `send_voice_data`；
+    SDK 不可用时自动回退浏览器采集（AudioWorklet 20 ms 分帧）
   - 收包 `ts://voice` → 每用户独立解码器 → 抖动缓冲后按用户音量播放
   - 本地静音 / 闭麦 / 单用户音量与本地静音，说话绿圈由收包时间和
     本地音量推导
@@ -107,9 +109,16 @@ npm run typecheck
 
 ## 构建
 
+首次构建前拉取两个不入库的运行时资源（屏幕共享内核与 veRTC 音频 SDK）：
+
 ```bash
+npm run easytier:fetch
+npm run volc:fetch
 npm run app:build
 ```
+
+火山 SDK 的 AppId 不写进代码：启动前设置环境变量 `RAYSPEAK_VOLC_APPID`，
+或写 `src-tauri/resources/volc/appid.txt`。缺省时启动仍正常，采集自动回退浏览器。
 
 产物：
 
