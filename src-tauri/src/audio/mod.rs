@@ -16,6 +16,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 use serde_json::json;
 use tauri::{AppHandle, Emitter};
 use tsclient_rs::Client as VoiceClient;
@@ -41,6 +42,7 @@ extern "system" {
 enum Command {
     Config(Box<AudioConfig>),
     Ptt(bool),
+    Monitor(bool),
     Client(Option<Arc<VoiceClient>>),
     ListDevices(SyncSender<Result<Vec<DeviceInfo>, String>>),
     Status(SyncSender<AudioStatus>),
@@ -66,6 +68,7 @@ impl AudioService {
             chain: Chain::new(),
             gate: VoiceGate::new(GateConfig::default()),
             encoder: None,
+            monitor: false,
             error: None,
             frames: 0,
             last_stats: Instant::now() - Duration::from_secs(1),
@@ -95,6 +98,11 @@ impl AudioService {
 
     pub fn set_ptt(&self, active: bool) {
         self.send(Command::Ptt(active));
+    }
+
+    /// 自听/校准：把处理后的采集帧经 `ts://mic-monitor` 发给前端播放。
+    pub fn set_monitor(&self, active: bool) {
+        self.send(Command::Monitor(active));
     }
 
     pub fn set_client(&self, client: Option<Arc<VoiceClient>>) {
@@ -148,6 +156,7 @@ struct EngineState {
     chain: Chain,
     gate: VoiceGate,
     encoder: Option<Encoder>,
+    monitor: bool,
     error: Option<String>,
     frames: u64,
     last_stats: Instant,
@@ -182,6 +191,7 @@ impl EngineState {
         match command {
             Command::Config(config) => self.apply_config(*config),
             Command::Ptt(active) => self.gate.set_ptt(active),
+            Command::Monitor(active) => self.monitor = active,
             Command::Client(client) => {
                 self.client = client;
                 if self.client.is_none() {
@@ -326,6 +336,19 @@ impl EngineState {
 
         let mut frame = frame;
         self.chain.process(&mut frame);
+        if self.monitor {
+            let mut bytes = Vec::with_capacity(frame.pcm.len() * 4);
+            for sample in &frame.pcm {
+                bytes.extend_from_slice(&sample.to_le_bytes());
+            }
+            let _ = self.app.emit(
+                "ts://mic-monitor",
+                json!({
+                    "pcm": BASE64.encode(&bytes),
+                    "levelDb": frame_level_db(&frame.pcm),
+                }),
+            );
+        }
 
         let now = Instant::now();
         let (open, output) = self.gate.apply(frame, now);
@@ -401,4 +424,14 @@ impl EngineState {
             stats.error = self.error.clone();
         }
     }
+}
+
+/// 20 ms 帧的 RMS 电平，用于自听/校准（门控之前，未开闸也能看到底噪）。
+fn frame_level_db(pcm: &[f32]) -> f32 {
+    if pcm.is_empty() {
+        return -90.0;
+    }
+    let energy: f64 = pcm.iter().map(|value| (*value as f64) * (*value as f64)).sum();
+    let rms = (energy / pcm.len() as f64).sqrt() as f32;
+    20.0 * rms.max(1e-5).log10()
 }

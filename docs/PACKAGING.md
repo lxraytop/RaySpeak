@@ -200,11 +200,10 @@ rayspeak.exe --mic-diag 8   # 默认麦克风录 8 秒，输出 WAV + 指标
 播放侧不再有独立的自检入口：播放统一在 WebView2（Chromium + WebCodecs），
 设备是否可用用设置页的「测试扬声器」三段音确认即可。
 
-前端 DSP 与 Rust DSP 也可以离线验收，不需要任何音频设备：
+Rust DSP 可以离线验收，不需要任何音频设备：
 
 ```bash
-npm run audio:check                        # AudioWorklet 的 8 项断言
-cd src-tauri && cargo test --lib           # Rust 侧门控/高通/噪声门/限幅 + 屏幕共享
+cd src-tauri && cargo test --lib           # 门控/高通/噪声门/限幅 + 屏幕共享
 ```
 
 采集可用性单独排查（不需要连服务器）：

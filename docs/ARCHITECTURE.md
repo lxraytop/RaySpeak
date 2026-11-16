@@ -76,7 +76,7 @@ Rust/前端都**不得**再按 `ChannelDto.order` 数值排序。
 - 文件：`list_files`、`upload_file`、`download_file`、`delete_file`
 - 语音：`set_voice_enabled`、`send_voice_data`、`set_audio_state`、
   `apply_audio_config`、`audio_list_devices`、`audio_status`、`audio_set_ptt`、
-  `audio_stats`、`probe_mic_devices`
+  `audio_set_monitor`、`audio_stats`、`probe_mic_devices`
 - 应用：`get_app_info`、`open_data_dir`、`take_deep_link`、`send_plugin_command_backend`
 
 ### 图标与头像
@@ -238,8 +238,9 @@ VolcCapture ─► ProcessorChain(高通) ─► VoiceGate ─► Encoder ─►
 - **诊断**：`ts://mic-activity` 驱动说话绿圈与设置页电平条；`audio_stats` 暴露
   `micActive / micDevice / micRate / micLevelDb / micGate / micFrames / micOverruns /
   ansMode / error`。`--mic-diag` / `--mic-scan` 同样走 veRTC 采集。
-  设置页「本地测试 / 自听 / 校准」是唯一还会用 `getUserMedia` 的地方，
-  只在用户点击时临时读麦克风，并先让后端停采集。
+- **自听与校准**：`audio_set_monitor` 打开后，采集线程把每帧（高通后、门控前）
+  经 `ts://mic-monitor` 发给设置页播放并计算电平；未连接也能临时开麦。
+  这样「听到的麦克风」与「发送的麦克风」永远是同一支、同一条链。
 - **播放**：只有 WebView 一条路径（Chromium 音频栈 + WebCodecs Opus）；接收侧按
   `packetId` 重排、丢包用上一帧衰减掩盖、每用户独立解码器与增益。
 

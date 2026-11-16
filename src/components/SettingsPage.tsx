@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState, type ReactNode } from 'react'
+import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react'
 import {
   AudioLines,
   Bell,
@@ -41,7 +41,6 @@ import {
   type Settings,
 } from '../settings'
 import { groupMap } from '../data/mock'
-import { CAPTURE_PROCESSOR, CAPTURE_WORKLET_SOURCE } from '../audio/captureWorklet'
 import {
   errorText,
   listenEvent,
@@ -90,6 +89,8 @@ interface Props {
   onSection: (section: SettingsSection) => void
   onChange: (patch: Partial<Settings>) => void
   onAudioTestHold?: (active: boolean) => void
+  /** 自听/校准期间让后端采集并推送 `ts://mic-monitor`（未连接也生效）。 */
+  onAudioMonitor?: (active: boolean) => void
   onReset: () => void
   onClose: () => void
   onToast: (message: string) => void
@@ -196,6 +197,14 @@ function dbToPercent(db: number) {
   return Math.max(0, Math.min(100, ((db - METER_FLOOR_DB) / -METER_FLOOR_DB) * 100))
 }
 
+/** `ts://mic-monitor` 传的是小端 f32 PCM。 */
+function base64ToFloat32(text: string) {
+  const raw = atob(text)
+  const bytes = new Uint8Array(raw.length)
+  for (let index = 0; index < raw.length; index += 1) bytes[index] = raw.charCodeAt(index)
+  return new Float32Array(bytes.buffer, 0, Math.floor(bytes.length / 4))
+}
+
 /**
  * 参考 TeamSpeak 3 / Discord 的输入电平条：实时电平 + 门限刻度 + 底噪标记，
  * 用户能直接看出「说话时有没有越过阈值」。
@@ -271,20 +280,18 @@ export function SettingsPage({
   onSection,
   onChange,
   onAudioTestHold,
+  onAudioMonitor,
   onReset,
   onClose,
   onToast,
 }: Props) {
-  const [testing, setTesting] = useState(false)
+  const [listening, setListening] = useState(false)
   const [probing, setProbing] = useState(false)
   const [probeRows, setProbeRows] = useState<
     Array<{ device: string; hasSignal: boolean; rmsDbfs: number; peakDbfs: number }>
   >([])
-  const [testDb, setTestDb] = useState<number | null>(null)
+  const [monitorDb, setMonitorDb] = useState<number | null>(null)
   const [liveDb, setLiveDb] = useState<number | null>(null)
-  const [liveThreshold, setLiveThreshold] = useState<number | null>(null)
-  const [liveFloor, setLiveFloor] = useState<number | null>(null)
-  const [monitor, setMonitor] = useState(false)
   const [calibrating, setCalibrating] = useState(false)
   const [devices, setDevices] = useState<MediaDeviceInfo[]>([])
   const [appInfo, setAppInfo] = useState<{ version: string; dataDir: string } | null>(null)
@@ -293,6 +300,16 @@ export function SettingsPage({
   const [audioStatus, setAudioStatus] = useState<AudioStatusDto | null>(null)
   const [renaming, setRenaming] = useState(false)
   const [profileName, setProfileName] = useState('')
+  // 自听播放：只有 `listening` 时才把后端的采集帧排进 AudioContext。
+  const playbackRef = useRef<{
+    ctx: AudioContext
+    master: GainNode
+    next: number
+    sources: Set<AudioBufferSourceNode>
+  } | null>(null)
+  const calibrationRef = useRef<number[]>([])
+  const calibratingRef = useRef(false)
+  const calibrationTimer = useRef<number | null>(null)
 
   useEffect(() => {
     if (demoMode) return
@@ -406,125 +423,110 @@ export function SettingsPage({
     }
   }, [section, demoMode])
 
-  // 本地测试 / 校准 / 设备检测会自己打开麦克风：先让原生采集释放设备，
-  // 否则两个采集流会抢同一支麦克风（原生侧报设备占用，界面又自动回退）。
-  // 这个 effect 必须排在采集 effect 之前，保证同一次提交里先请求释放。
+  // 设备检测会自己打开采集引擎：先让常驻采集让出设备。
   useEffect(() => {
-    onAudioTestHold?.(testing || calibrating || probing)
-  }, [testing, calibrating, probing, onAudioTestHold])
+    onAudioTestHold?.(probing)
+  }, [probing, onAudioTestHold])
   useEffect(() => () => onAudioTestHold?.(false), [onAudioTestHold])
 
-  /** 火山采集停止需要一次 IPC 往返 + 120ms 防抖，开麦前等一下。 */
+  /** 采集停止需要一次 IPC 往返 + 120ms 防抖，开麦前等一下。 */
   const waitForNativeRelease = async () => {
     await new Promise((resolve) => window.setTimeout(resolve, 260))
   }
 
+  // 自听与校准都走后端真实采集：未连接时也会临时开麦。
+  const monitorRequested = listening || calibrating
   useEffect(() => {
-    if (!testing) {
-      setTestDb(null)
-      return
-    }
-    let disposed = false
-    let stream: MediaStream | null = null
-    let context: AudioContext | null = null
-    let node: AudioWorkletNode | null = null
+    onAudioMonitor?.(monitorRequested)
+  }, [monitorRequested, onAudioMonitor])
+  useEffect(() => () => onAudioMonitor?.(false), [onAudioMonitor])
 
-    const run = async () => {
-      try {
-        await waitForNativeRelease()
-        // 本地测试只验证「这支麦克风有没有信号、音量是否合适」：
-        // 浏览器侧的 3A 全部关闭，避免把处理效果误当成设备效果。
-        stream = await navigator.mediaDevices.getUserMedia({
-          audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false },
-          video: false,
-        })
-        if (disposed) {
-          stream.getTracks().forEach((track) => track.stop())
-          return
-        }
-        try {
-          context = new AudioContext({ sampleRate: 48000, latencyHint: 'interactive' })
-        } catch {
-          context = new AudioContext({ latencyHint: 'interactive' })
-        }
-        // getUserMedia/await 之后用户手势已过期，自动播放策略会把新建的
-        // AudioContext 停在 suspended —— 不自听就没声音。
-        if (context.state === 'suspended') {
-          await context.resume().catch(() => {})
-        }
-        // 诊断在浏览器里读麦克风（先暂停 veRTC 采集），只套用高通；
-        // AI 降噪由 SDK 内部完成，无法在这里复现。
-        const moduleUrl = URL.createObjectURL(
-          new Blob([CAPTURE_WORKLET_SOURCE], { type: 'application/javascript' }),
-        )
-        await context.audioWorklet.addModule(moduleUrl)
-        URL.revokeObjectURL(moduleUrl)
-        const sink = context as AudioContext & { setSinkId?: (id: string) => Promise<void> }
-        if (sink.setSinkId) await sink.setSinkId(settings.outputDevice || '').catch(() => {})
-        const source = context.createMediaStreamSource(stream)
-        const gain = context.createGain()
-        gain.gain.value = Math.max(0, Math.min(2, settings.inputVolume / 100))
-        node = new AudioWorkletNode(context, CAPTURE_PROCESSOR, {
-          processorOptions: {
-            frameSize: Math.round(((context.sampleRate || 48000) * settings.frameSize) / 1000),
-            channels: 1,
-            highPass: settings.highPass,
-            gateEnabled: false,
-          },
-        })
-        source.connect(gain)
-        gain.connect(node)
-        // 自听：听到的是「浏览器读到的输入信号」。
-        // 无论开关如何都要连到 destination，否则 worklet 不被拉取、电平条不动；
-        // 关掉时用增益 0 静音（createGain() 默认是 1，会把麦克风一直放出来）。
-        const listen = context.createGain()
-        listen.gain.value = monitor ? 1 : 0
-        node.connect(listen).connect(context.destination)
-        node.port.onmessage = (event: MessageEvent) => {
-          if (disposed) return
-          const payload = event.data as {
-            frame: ArrayBuffer
-            frames: number
-            levelDb: number
-          }
-          setTestDb(
-            Number.isFinite(payload.levelDb)
-              ? Math.max(-90, Math.min(0, payload.levelDb))
-              : -90,
-          )
-        }
-      } catch {
-        onToast('无法打开麦克风，请检查设备与系统权限')
-        setTesting(false)
+  useEffect(() => {
+    if (section !== 'audio' || demoMode) return
+    let off: (() => void) | undefined
+    let disposed = false
+    void listenEvent<{ pcm: string; levelDb: number }>('ts://mic-monitor', (event) => {
+      if (disposed) return
+      const level = Number.isFinite(event.levelDb)
+        ? Math.max(-90, Math.min(0, event.levelDb))
+        : -90
+      setMonitorDb(level)
+      if (calibratingRef.current) calibrationRef.current.push(level)
+      if (!listening || !event.pcm) return
+
+      let entry = playbackRef.current
+      if (!entry) {
+        const ctx = new AudioContext({ sampleRate: 48000, latencyHint: 'interactive' })
+        const sink = ctx as AudioContext & { setSinkId?: (id: string) => Promise<void> }
+        if (sink.setSinkId) void sink.setSinkId(settings.outputDevice || '').catch(() => {})
+        if (ctx.state === 'suspended') void ctx.resume().catch(() => {})
+        const master = ctx.createGain()
+        master.gain.value = Math.max(0, Math.min(1, settings.outputVolume / 100))
+        master.connect(ctx.destination)
+        entry = { ctx, master, next: 0, sources: new Set() }
+        playbackRef.current = entry
       }
-    }
-    void run()
+      const samples = base64ToFloat32(event.pcm)
+      if (!samples.length) return
+      const buffer = entry.ctx.createBuffer(1, samples.length, 48000)
+      buffer.copyToChannel(samples, 0)
+      const source = entry.ctx.createBufferSource()
+      source.buffer = buffer
+      source.connect(entry.master)
+      const startAt = Math.max(entry.ctx.currentTime + 0.06, entry.next)
+      // 积压超过 400ms 说明中间掉帧了，直接重新对齐时间轴。
+      if (entry.next && startAt - entry.ctx.currentTime > 0.4) entry.next = 0
+      source.start(startAt)
+      entry.next = startAt + buffer.duration
+      entry.sources.add(source)
+      source.onended = () => entry?.sources.delete(source)
+    }).then((remove) => {
+      if (disposed) remove()
+      else off = remove
+    })
     return () => {
       disposed = true
-      node?.port.postMessage({ type: 'params' })
-      node?.disconnect()
-      stream?.getTracks().forEach((track) => track.stop())
-      if (context) void context.close()
+      off?.()
     }
-  }, [
-    testing,
-    monitor,
-    settings.outputDevice,
-    settings.inputVolume,
-    settings.highPass,
-    settings.frameSize,
-    settings.inputSensitivity,
-    settings.noiseFloorDb,
-    settings.vadThreshold,
-    onToast,
-  ])
+  }, [section, demoMode, listening, settings.outputDevice, settings.outputVolume])
 
-  // 已连接时电平由 Rust 采集服务上报。
+  // 停止自听时把排队的帧与 AudioContext 一起回收。
+  useEffect(() => {
+    if (monitorRequested) return
+    setMonitorDb(null)
+    const entry = playbackRef.current
+    if (!entry) return
+    playbackRef.current = null
+    for (const source of entry.sources) {
+      try {
+        source.stop()
+      } catch {
+        /* already stopped */
+      }
+    }
+    void entry.ctx.close()
+  }, [monitorRequested])
+
+  useEffect(() => {
+    const entry = playbackRef.current
+    if (entry) entry.master.gain.value = Math.max(0, Math.min(1, settings.outputVolume / 100))
+  }, [settings.outputVolume])
+
+  useEffect(() => {
+    return () => {
+      if (calibrationTimer.current) window.clearTimeout(calibrationTimer.current)
+      const entry = playbackRef.current
+      if (entry) {
+        playbackRef.current = null
+        void entry.ctx.close()
+      }
+    }
+  }, [])
+
+  // 已连接或自听时电平由 Rust 采集服务上报。
   useEffect(() => {
     if (section !== 'audio' || demoMode) {
       setLiveDb(null)
-      setLiveThreshold(null)
-      setLiveFloor(null)
       return
     }
     let off: (() => void) | undefined
@@ -541,50 +543,28 @@ export function SettingsPage({
     }
   }, [section, demoMode])
 
-  const calibrateInput = async () => {
+  const calibrateInput = () => {
     if (calibrating) return
+    calibrationRef.current = []
+    calibratingRef.current = true
     setCalibrating(true)
-    await waitForNativeRelease()
-    let stream: MediaStream | null = null
-    let context: AudioContext | null = null
-    try {
-      stream = await navigator.mediaDevices.getUserMedia({ audio: true })
-      context = new AudioContext()
-      const analyser = context.createAnalyser()
-      analyser.fftSize = 1024
-      context.createMediaStreamSource(stream).connect(analyser)
-      const data = new Uint8Array(analyser.fftSize)
-      const samples: number[] = []
-      const started = performance.now()
-      await new Promise<void>((resolve) => {
-        const tick = () => {
-          analyser.getByteTimeDomainData(data)
-          let energy = 0
-          for (let index = 0; index < data.length; index += 1) {
-            const value = (data[index] - 128) / 128
-            energy += value * value
-          }
-          const db = 20 * Math.log10(Math.max(Math.sqrt(energy / data.length), 1e-6))
-          if (db > -89) samples.push(db)
-          if (performance.now() - started < 1800) requestAnimationFrame(tick)
-          else resolve()
-        }
-        tick()
-      })
+    calibrationTimer.current = window.setTimeout(() => {
+      calibrationTimer.current = null
+      calibratingRef.current = false
+      const samples = calibrationRef.current.slice().sort((a, b) => a - b)
+      setCalibrating(false)
+      if (!samples.length) {
+        onToast('校准失败：没有收到采集帧，请检查设备与 SDK 状态')
+        return
+      }
       // 取 20% 分位而不是最小值：偶尔一帧绝对静音不会把底噪压死。
-      samples.sort((a, b) => a - b)
-      const picked = samples.length ? samples[Math.floor(samples.length * 0.2)] : -60
+      const picked = samples[Math.floor(samples.length * 0.2)]
       const floorDb = Math.max(-90, Math.min(-30, Math.round(picked)))
       onChange({ noiseFloorDb: floorDb, inputSensitivity: 'auto' })
       onToast(`环境底噪约 ${floorDb} dBFS，发送阈值已设为 ${autoVadThreshold(floorDb)} dBFS`)
-    } catch {
-      onToast('校准失败：请授予麦克风权限后重试')
-    } finally {
-      stream?.getTracks().forEach((track) => track.stop())
-      if (context) void context.close()
-      setCalibrating(false)
-    }
+    }, 1800)
   }
+
 
   const playTestTone = async () => {
     let context: AudioContext | null = null
@@ -795,10 +775,12 @@ export function SettingsPage({
 
   // 电平条数据源：测试中优先本地测试（此时原生采集被临时暂停，事件会停更），
   // 否则已连接优先真实链路，未连接退回本地测试。
-  const meterDb = testing ? testDb : liveDb ?? testDb
-  const meterThreshold = liveThreshold ?? effectiveVadThreshold(settings)
+  const meterDb = monitorRequested
+    ? monitorDb
+    : liveDb ?? (nativeStats?.micActive ? nativeStats.micLevelDb : null)
+  const meterThreshold = effectiveVadThreshold(settings)
   const meterFloor =
-    settings.inputSensitivity === 'auto' ? (liveFloor ?? settings.noiseFloorDb) : null
+    settings.inputSensitivity === 'auto' ? settings.noiseFloorDb : null
 
   const activeProfile =
     settings.audioProfiles.find((profile) => profile.id === settings.activeProfileId) ??
@@ -1101,10 +1083,10 @@ export function SettingsPage({
               </SetCard>
 
               <SetCard
-                title="采集与 AI 降噪"
-                desc="火山 veRTC 负责设备、3A 与 AI 降噪；麦克风只由后端独占"
+                title="麦克风"
+                desc="设备、增益与电平都来自同一条 veRTC 采集链路；自听也是这支麦克风"
               >
-                <SettingRow title="麦克风设备" desc="由 veRTC 枚举；切换后立即重建采集">
+                <SettingRow title="输入设备" desc="由 veRTC 枚举；切换后立即重建采集">
                   <Select
                     value={settings.nativeInput}
                     options={volcOptions}
@@ -1122,38 +1104,61 @@ export function SettingsPage({
                     disabled={probing}
                   >
                     <Mic size={13} strokeWidth={2} />
-                    {probing ? '检测中…' : '检测输入'}
+                    {probing ? '检测中…' : '检测所有设备'}
                   </button>
                   <span className="set-note">{volcNote}</span>
                 </div>
-                <SettingRow
-                  title="AI 降噪（火山 AINS）"
-                  desc="开启后使用 SDK 的神经网络降噪，与 NN 同代同族"
-                >
-                  <Switch
-                    checked={settings.ansMode > 0}
-                    onChange={(value) =>
-                      onChange({ ansMode: value ? settings.ansMode || 3 : 0 })
-                    }
+                <SettingRow title="麦克风增益" desc="过高会引入底噪，建议先校准底噪再微调">
+                  <Slider
+                    value={settings.inputVolume}
+                    min={0}
+                    max={100}
+                    suffix="%"
+                    onChange={(value) => onChange({ inputVolume: value })}
                   />
                 </SettingRow>
-                <SettingRow title="降噪档位" desc="档位越高抑制越强；3 为 AI 降噪">
-                  <Select
-                    value={String(settings.ansMode)}
-                    options={[
-                      { value: '0', label: '关闭' },
-                      { value: '1', label: '低' },
-                      { value: '2', label: '中' },
-                      { value: '3', label: 'AI · 高（推荐）' },
-                      { value: '4', label: 'AI · 更高' },
-                    ]}
-                    onChange={(value) => onChange({ ansMode: Number(value) })}
-                  />
-                </SettingRow>
+                <LevelMeter
+                  db={meterDb}
+                  threshold={meterThreshold}
+                  floor={meterFloor}
+                  auto={settings.inputSensitivity === 'auto'}
+                />
+                <div className="inline-actions">
+                  <button
+                    className="small-btn"
+                    onClick={() => setListening((value) => !value)}
+                    disabled={demoMode}
+                  >
+                    <Play size={13} strokeWidth={2} />
+                    {listening ? '停止自听' : '自听'}
+                  </button>
+                  <button
+                    className="small-btn"
+                    onClick={() => calibrateInput()}
+                    disabled={calibrating || demoMode}
+                  >
+                    <Mic size={13} strokeWidth={2} />
+                    {calibrating ? '校准中…' : '校准底噪'}
+                  </button>
+                  <span className="set-note">
+                    {monitorRequested
+                      ? '正在读取这支麦克风（未连接也可用）'
+                      : connected
+                        ? '已连接：电平来自实时发送链路'
+                        : '点「自听」或「校准底噪」会临时打开麦克风'}
+                  </span>
+                </div>
                 <p className="set-note">
-                  设备与 3A（回声消除/自动增益）由 veRTC 采集器管理。
-                  本地测试、自听与检测会临时暂停采集，结束后自动恢复。
+                  「校准底噪」用同一支麦克风采集 1.8 秒，取 20% 分位电平作为环境底噪
+                  （当前 {settings.noiseFloorDb} dBFS），自动阈值 = 底噪 + 9 dB
+                  （{autoVadThreshold(settings.noiseFloorDb)} dBFS）。
                 </p>
+                {monitorRequested && monitorDb !== null && monitorDb < -60 && (
+                  <p className="set-note warn">
+                    当前设备几乎没有信号（{monitorDb.toFixed(0)} dBFS）。
+                    请确认设备选择与系统麦克风权限，或换一支麦克风。
+                  </p>
+                )}
                 {probeRows.length > 0 && (
                   <div className="probe-list">
                     {probeRows.map((row) => {
@@ -1191,69 +1196,43 @@ export function SettingsPage({
                 )}
               </SetCard>
 
-              <SetCard
-                title="音量与监听"
-                desc="本地测试用于确认设备与增益；真实发送链路的电平在下方诊断卡片"
-              >
-                <SettingRow title="麦克风增益" desc="过高会引入底噪，建议先校准底噪再微调">
-                  <Slider
-                    value={settings.inputVolume}
-                    min={0}
-                    max={100}
-                    suffix="%"
-                    onChange={(value) => onChange({ inputVolume: value })}
-                  />
-                </SettingRow>
-                <LevelMeter
-                  db={meterDb}
-                  threshold={meterThreshold}
-                  floor={meterFloor}
-                  auto={settings.inputSensitivity === 'auto'}
-                />
-                <div className="inline-actions">
-                  <button className="small-btn" onClick={() => setTesting((value) => !value)}>
-                    <Play size={13} strokeWidth={2} />
-                    {testing ? '停止本地测试' : '本地测试'}
-                  </button>
-                  <button
-                    className="small-btn"
-                    onClick={() => void calibrateInput()}
-                    disabled={calibrating}
-                  >
-                    <Mic size={13} strokeWidth={2} />
-                    {calibrating ? '校准中…' : '校准底噪'}
-                  </button>
-                  <span className="set-note">
-                    {connected ? '已连接：电平来自实时链路' : '未连接：电平来自本地测试'}
-                  </span>
-                </div>
-                <p className="set-note">
-                  「校准底噪」会在安静环境采集 1.8 秒，取 20% 分位电平作为环境底噪
-                  （当前 {settings.noiseFloorDb} dBFS），自动阈值 = 底噪 + 9 dB
-                  （{autoVadThreshold(settings.noiseFloorDb)} dBFS）。
-                </p>
-                {testing && liveDb === null && testDb !== null && testDb < -60 && (
-                  <p className="set-note warn">
-                    当前麦克风几乎没有信号（{testDb.toFixed(0)} dBFS）。请点上方「检测输入」
-                    确认设备，或检查系统麦克风权限与耳机静音开关。
-                  </p>
-                )}
+              <SetCard title="降噪与处理" desc="AINS 与 3A 由 veRTC 采集器完成，本地只保留高通">
                 <SettingRow
-                  title="自听（本地监听）"
-                  desc="回放浏览器读到的麦克风信号（仅高通），建议戴耳机以免啸叫"
+                  title="AI 降噪（火山 AINS）"
+                  desc="开启后使用 SDK 的神经网络降噪，与 NN 同代同族"
                 >
                   <Switch
-                    checked={monitor}
-                    onChange={(value) => {
-                      setMonitor(value)
-                      if (value) setTesting(true)
-                    }}
+                    checked={settings.ansMode > 0}
+                    onChange={(value) =>
+                      onChange({ ansMode: value ? settings.ansMode || 3 : 0 })
+                    }
+                  />
+                </SettingRow>
+                <SettingRow title="降噪档位" desc="档位越高抑制越强；3 为 AI 降噪">
+                  <Select
+                    value={String(settings.ansMode)}
+                    options={[
+                      { value: '0', label: '关闭' },
+                      { value: '1', label: '低' },
+                      { value: '2', label: '中' },
+                      { value: '3', label: 'AI · 高（推荐）' },
+                      { value: '4', label: 'AI · 更高' },
+                    ]}
+                    onChange={(value) => onChange({ ansMode: Number(value) })}
+                  />
+                </SettingRow>
+                <SettingRow
+                  title="高通滤波"
+                  desc="80 Hz 以下整体切除，去掉桌面震动、空调与手持噪声"
+                >
+                  <Switch
+                    checked={settings.highPass}
+                    onChange={(value) => onChange({ highPass: value })}
                   />
                 </SettingRow>
                 <p className="set-note">
-                  采集开启时，本地测试与自听会临时暂停采集（结束后自动恢复）；
-                  默认输出若是 FxSound 等虚拟增强设备，其自身音效会干扰判断，
-                  试听时请直接选耳机/扬声器的物理设备。
+                  回声消除与自动增益由 veRTC 内部采集固定启用，不单独提供开关；
+                  「自听」听到的就是 SDK 降噪（+ 可选高通）之后、门控之前的信号。
                 </p>
               </SetCard>
 
@@ -1350,22 +1329,6 @@ export function SettingsPage({
                     建议同时绑定静音热键，避免环境音全程外泄。
                   </p>
                 )}
-              </SetCard>
-
-              <SetCard title="语音处理" desc="回声消除/自动增益/降噪由 veRTC 采集器统一处理">
-                <SettingRow
-                  title="高通滤波"
-                  desc="80 Hz 以下整体切除，去掉桌面震动、空调与手持噪声"
-                >
-                  <Switch
-                    checked={settings.highPass}
-                    onChange={(value) => onChange({ highPass: value })}
-                  />
-                </SettingRow>
-                <p className="set-note">
-                  veRTC 内部采集自带 AEC 与 AGC，降噪强度在「采集与 AI 降噪」里调。
-                  这里只保留编码前的本地高通滤波。
-                </p>
               </SetCard>
 
               <SetCard title="编码与网络" desc="上行质量与抗抖动；一般保持默认即可">

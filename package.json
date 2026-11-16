@@ -7,7 +7,6 @@
     "dev": "vite",
     "build": "vite build",
     "typecheck": "tsc --noEmit",
-    "audio:check": "node scripts/audio-check.mjs",
     "easytier:fetch": "node scripts/fetch-easytier.mjs",
     "volc:fetch": "node scripts/volc-fetch.mjs",
     "preview": "vite preview",

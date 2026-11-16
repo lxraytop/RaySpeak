@@ -320,6 +320,7 @@ export const protocol = {
   audioListDevices: () => invoke<AudioDeviceDto[]>('audio_list_devices'),
   audioStatus: () => invoke<AudioStatusDto>('audio_status'),
   audioSetPtt: (active: boolean) => invoke<void>('audio_set_ptt', { active }),
+  audioSetMonitor: (active: boolean) => invoke<void>('audio_set_monitor', { active }),
   audioStats: () => invoke<AudioStats>('audio_stats'),
   probeMicDevices: () => invoke<string>('probe_mic_devices'),
   sendVoiceData: (data: string, codec: number) =>

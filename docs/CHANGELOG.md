@@ -31,12 +31,22 @@ TeamSpeak 协议、`Client::send_voice` 的包格式与调用时序、屏幕共�
   与前端 `getUserMedia` 采集。采集失败（SDK/AppId/设备）时错误写入
   `audio_stats.error` / `audio_status.error`，设置页诊断卡显示原因。
   这样做的代价是 SDK 不可用即无声，但避免了两套采集的语义分叉。
-- 设置页的本地测试 / 自听 / 校准仍用 `getUserMedia`，仅在用户点击时临时读麦克风，
-  并先通过 `onAudioTestHold` 让后端停采集。
+
+### 音频设置页重做（单一设备来源）
+
+- 新增 `audio_set_monitor` 命令与 `ts://mic-monitor` 事件：自听与底噪校准
+  直接使用 veRTC 采集的同一支麦克风、同一处理链（高通之后、门控之前），
+  未连接时也能临时开麦；不再出现「设置页用默认麦克风、实际发送用另一支」。
+- 「本地测试 / 自听」合并为一个「自听」开关；校准从点击开始采集 1.8 秒的
+  真实帧，取 20% 分位作为底噪，失败时明确提示没有收到采集帧。
+- 卡片重新划分：麦克风（设备 / 增益 / 电平 / 自听 / 校准 / 全设备检测）、
+  降噪与处理（AINS + 高通）、扬声器、输入方式、编码与网络、采集诊断。
+- 删除已无用的 AudioWorklet（`src/audio/captureWorklet.ts`）、
+  `scripts/audio-check.mjs` 与 `npm run audio:check`：它测的是已移除的浏览器采集链。
 
 ### 设置与配置
 
-- 新增「AI 降噪」卡片（开关 + 0..4 档位 + veRTC 设备下拉 + 可用性提示）。
+- 新增「降噪与处理」卡片：AINS 开关 + 0..4 档位 + 高通；设备选择在「麦克风」卡片。
 - 移除只对浏览器链路有效的设置项：采集后端、降噪方式、门的深度、回声消除、
   自动增益、浏览器设备选择及其预设。
 - 配置档新增 `ansMode`（`AUDIO_PROFILE_KEYS` 现为 16 项）；
@@ -65,9 +75,9 @@ TeamSpeak 协议、`Client::send_voice` 的包格式与调用时序、屏幕共�
   静音房间 raw −74.7 dBFS → AI 档 −78.3 dBFS。
 - 重命名 `VolcEngineRTC.dll` 后冷启动：`--audio-status` 报错但不崩溃；
   移除回退后表现为「麦克风不可用」，进程与播放不受影响。
-- 移除浏览器采集后：`npm run typecheck`、`npm run audio:check`（8/8）、
-  `cargo test --lib`（33 项）通过；设置页在 `?screen=settings&section=audio&demo=1`
-  下只剩 veRTC 设备/AI 降噪/高通，无残留的浏览器选项。
+- 移除浏览器采集后：`npm run typecheck`、`cargo test --lib`（33 项）通过；
+  设置页在 `?screen=settings&section=audio&demo=1` 下只剩 veRTC 设备/AI 降噪/高通，
+  无残留的浏览器选项；自听/校准与发送共用同一设备（`ts://mic-monitor`）。
 - `npm run app:build` 成功（release 3m12s；NSIS 包 36.8 MiB）。
   `target/release/rayspeak.exe --audio-status` 在「exe 同目录放 `volc/`」的安装布局下
   返回 `{"compiled":true,"dllLoaded":true,"appId":false}`——缺 AppId 时麦克风不可用，

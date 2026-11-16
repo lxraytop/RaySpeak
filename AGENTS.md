@@ -45,7 +45,6 @@ RaySpeak 是一个 Windows 桌面 TeamSpeak 3 第三方客户端：
 npm install
 npm run dev         # 浏览器演示模式（不连服务器）
 npm run typecheck   # 每次改 TS 必跑
-npm run audio:check # 采集侧 DSP 自检（7 项断言，无需设备）
 npm run easytier:fetch # 下载并校验屏幕共享用的 EasyTier 内核（首次构建前执行）
 npm run volc:fetch     # 拉取并校验音频用的火山 veRTC SDK（首次构建前执行，不入库）
 npm run app:dev     # Tauri 开发窗口
@@ -205,8 +204,12 @@ TeamSpeak 服务器
     - 设备 ID 只存 `nativeInput`（veRTC ID）；Rust 找不到指定设备时直接报错，
       绝不悄悄回落系统默认，错误经 `audio_stats.error` / `audio_status.error` 上报。
     - 采集失败（SDK/DLL/AppId/设备）时没有兜底：麦克风不可用，设置页诊断卡显示原因。
-    - 设置页的本地测试/校准/检测会用浏览器临时读麦克风，先 `onAudioTestHold`
-      让服务停采集（等 ~260 ms），避免抢设备与「SDK 全局单例」冲突。
+    - 自听与底噪校准走 `audio_set_monitor`：采集线程把「高通后、门控前」的帧经
+      `ts://mic-monitor` 推给设置页播放/计量，未连接也能临时开麦。
+      **不要**再让设置页用 `getUserMedia` 测麦克风——那会读到另一支设备，
+      与实际发送不一致（这次就是因此重做的）。
+    - 只有「检测所有设备」会临时停采集（`onAudioTestHold` + 等 ~260 ms），
+      因为它要逐个打开设备，会和常驻采集抢设备与「SDK 全局单例」。
     - 火山 SDK 不在仓库里：`npm run volc:fetch` 生成 `resources/volc/` 与
       `volc-sdk/`（都不入库）。运行期用 `LOAD_WITH_ALTERED_SEARCH_PATH` 从
       `resources/volc` 加载 DLL，构建期用 `/DELAYLOAD:VolcEngineRTC.dll`
@@ -334,7 +337,6 @@ vendor 补丁需要随 crate 升级维护、屏幕共享无中继树。
 
 ```bash
 npm run typecheck
-npm run audio:check
 npm run easytier:fetch   # 首次构建/打包前
 npm run volc:fetch       # 首次构建/打包前（音频 AI 降噪）
 cd src-tauri && cargo test --lib && cargo check

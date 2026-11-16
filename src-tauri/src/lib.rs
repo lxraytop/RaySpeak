@@ -1773,6 +1773,14 @@ fn audio_set_ptt(state: State<'_, Arc<Bridge>>, active: bool) {
     }
 }
 
+/// 自听/底噪校准：开启后采集帧经 `ts://mic-monitor` 发给前端播放。
+#[tauri::command]
+fn audio_set_monitor(state: State<'_, Arc<Bridge>>, active: bool) {
+    if let Some(service) = state.inner().audio.lock().unwrap().clone() {
+        service.set_monitor(active);
+    }
+}
+
 #[tauri::command]
 fn audio_stats(state: State<'_, Arc<Bridge>>) -> audio::AudioStats {
     state
@@ -1983,6 +1991,7 @@ pub fn run() {
             audio_list_devices,
             audio_status,
             audio_set_ptt,
+            audio_set_monitor,
             audio_stats,
             probe_mic_devices,
             send_voice_data,

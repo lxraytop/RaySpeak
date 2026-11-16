@@ -302,6 +302,8 @@ export default function App() {
   const [nativeLabels, setNativeLabels] = useState<Record<string, string>>({})
   // 设置页在本地测试/校准/设备检测时会自己打开麦克风，这里先让后端采集释放设备。
   const [nativeTestHold, setNativeTestHold] = useState(false)
+  // 自听/校准：即使用户未连接，也让后端采集并推送 `ts://mic-monitor`。
+  const [audioMonitor, setAudioMonitor] = useState(false)
   const connectedRef = useRef(connected)
   connectedRef.current = connected
   const activeIdRef = useRef(activeId)
@@ -2152,7 +2154,8 @@ export default function App() {
     const timer = window.setTimeout(() => {
       void protocol
         .applyAudioConfig({
-          micEnabled: connected && !demoMode && !nativeTestHold,
+          // 未连接时也可能因自听/校准而需要采集。
+          micEnabled: !demoMode && !nativeTestHold && (connected || audioMonitor),
           // veRTC 只认自己的设备 ID；选择设备时已同步写进 nativeInput。
           inputDevice: settings.nativeInput || null,
           inputVolume: Math.max(0, Math.min(2, settings.inputVolume / 100)),
@@ -2174,6 +2177,7 @@ export default function App() {
     connected,
     demoMode,
     nativeTestHold,
+    audioMonitor,
     muted,
     settings.nativeInput,
     settings.inputVolume,
@@ -2193,6 +2197,11 @@ export default function App() {
     if (!isTauri) return
     void protocol.audioSetPtt(pttHeld).catch(() => {})
   }, [pttHeld])
+
+  useEffect(() => {
+    if (!isTauri) return
+    void protocol.audioSetMonitor(audioMonitor).catch(() => {})
+  }, [audioMonitor])
 
   useEffect(() => {
     if (!isTauri) return
@@ -2928,6 +2937,7 @@ export default function App() {
           onSection={setSettingsSection}
           onChange={updateSettings}
           onAudioTestHold={setNativeTestHold}
+          onAudioMonitor={setAudioMonitor}
           onReset={resetSettings}
           onClose={() => setPage(settingsReturn)}
           onToast={notify}
