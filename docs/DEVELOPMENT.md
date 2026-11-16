@@ -64,7 +64,9 @@ npm run volc:fetch -- --download   # 从官方直链下载
 缺少 SDK 时 `shim/volc_audio.cc` 不参与编译，应用仍能构建，运行期自动回退浏览器采集。
 
 AppId 只从 `RAYSPEAK_VOLC_APPID` 或 `src-tauri/resources/volc/appid.txt`
-（未入库）读取。排查采集可用性：
+（未入库）读取。注意 `resources/volc/**/*` 会整体打进安装包：放了 `appid.txt`
+就等于把 AppId 随安装包分发，对外发布前应移除它并改用环境变量。
+排查采集可用性：
 
 ```bash
 rayspeak.exe --audio-status   # compiled / dllLoaded / appId / error
