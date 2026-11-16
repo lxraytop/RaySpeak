@@ -92,10 +92,10 @@ TeamSpeak 协议、`Client::send_voice` 的包格式与调用时序、屏幕共�
 - 移除浏览器采集 + 改用 RNNoise 后：`npm run typecheck`、`cargo test --lib`（36 项）通过；
   设置页在 `?screen=settings&section=audio&demo=1` 下只剩 veRTC 设备/降噪方式/高通，
   无残留的浏览器选项；自听/校准与发送共用同一设备（`ts://mic-monitor`）。
-- `npm run app:build` 成功（release 3m12s；NSIS 包 36.8 MiB）。
-  `target/release/rayspeak.exe --audio-status` 在「exe 同目录放 `volc/`」的安装布局下
-  返回 `{"compiled":true,"dllLoaded":true,"appId":false}`——缺 AppId 时麦克风不可用，
-  但不影响进程启动。
+- `npm run app:build` 成功（release 1m08s；NSIS 包 37.02 MiB）。
+  打包后的 `rayspeak.exe --audio-status` 返回
+  `{"compiled":true,"dllLoaded":true,"appId":true,"error":null}`
+  （AppId 来自随包分发的 `volc/appid.txt`）。
 
 ### 尚未完成
 
