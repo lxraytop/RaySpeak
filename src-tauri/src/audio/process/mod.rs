@@ -1,7 +1,8 @@
-//! 帧级处理链。veRTC 链路的降噪/3A 在 SDK 内部完成，这里只保留本地开关。
+//! 帧级处理链。veRTC 只负责采集，降噪由本地处理器完成。
 
 pub mod dfn;
 pub mod filters;
+pub mod rnnoise;
 
 use crate::audio::capture::Frame;
 
@@ -29,5 +30,9 @@ impl Chain {
         for processor in self.processors.iter_mut() {
             processor.process(frame);
         }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.processors.is_empty()
     }
 }

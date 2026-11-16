@@ -77,7 +77,9 @@ impl VolcCapture {
             overruns: 0,
             gain: 1.0,
             device: None,
-            ans_mode: 3,
+            // 只做采集：veRTC 的降噪依赖进房链路，实测不作用在回调帧上，
+            // 降噪改由本地处理链（RNNoise）完成。
+            ans_mode: 0,
             running: false,
             ts_us: 0,
             resource_dir: resource_dir.map(Path::to_path_buf),

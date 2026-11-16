@@ -1891,6 +1891,11 @@ pub fn mic_scan() -> String {
     micdiag::scan()
 }
 
+/// 对比 ansMode 0/3/4 的采集电平，供 `rayspeak.exe --ans-probe` 使用。
+pub fn ans_probe(seconds: f32) -> String {
+    micdiag::ans_probe(seconds)
+}
+
 /// 火山采集可用性（SDK / DLL / AppId），供 `rayspeak.exe --audio-status` 使用。
 pub fn audio_status_report() -> String {
     serde_json::to_string(&audio_volc::status(None)).unwrap_or_default()

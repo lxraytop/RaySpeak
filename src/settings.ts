@@ -6,6 +6,8 @@ import type {
   ThemeMode,
 } from './types'
 
+export type DenoiseMode = 'off' | 'rnnoise' | 'dfn'
+
 /**
  * 一套完整的音频配置。用户可保存多套并按场景切换（开会 / 游戏 / 音乐 / 外放）。
  * 切换配置只是把这里的字段写回 Settings 的扁平字段，引擎读取的仍是扁平值，
@@ -14,8 +16,8 @@ import type {
 export interface AudioProfile {
   id: string
   name: string
-  /** veRTC AI 降噪档位 0..4，3 = AI */
-  ansMode: number
+  /** 本地降噪方式；veRTC AINS 未进房时不生效，改用本地处理器 */
+  denoise: DenoiseMode
   // veRTC 的设备 ID；选择设备时同步写这里。
   nativeInput: string
   outputDevice: string
@@ -35,7 +37,7 @@ export interface AudioProfile {
 }
 
 export const AUDIO_PROFILE_KEYS: Array<keyof AudioProfile> = [
-  'ansMode',
+  'denoise',
   'nativeInput',
   'outputDevice',
   'inputVolume',
@@ -128,7 +130,7 @@ export interface Settings {
   showChannelCounts: boolean
   nativeInput: string
   outputDevice: string
-  ansMode: number
+  denoise: DenoiseMode
   inputVolume: number
   outputVolume: number
   inputMode: 'vad' | 'ptt' | 'open'
@@ -247,7 +249,7 @@ export const defaultSettings: Settings = {
   showChannelCounts: true,
   nativeInput: '',
   outputDevice: '',
-  ansMode: 3,
+  denoise: 'rnnoise',
   inputVolume: 100,
   outputVolume: 100,
   inputMode: 'vad',
@@ -351,13 +353,16 @@ export function effectiveVadThreshold(settings: Settings) {
     : settings.vadThreshold
 }
 
+/** 只接受已实现的降噪方式；dfn 在模型接入前不作为可选值。 */
+function normalizeDenoise(value: unknown): DenoiseMode {
+  return value === 'off' ? 'off' : 'rnnoise'
+}
+
 /** 保证至少有一套配置，并且 activeProfileId 指向存在的配置。 */
 export function ensureProfiles(settings: Settings): Settings {
   const migrate = (profile: AudioProfile): AudioProfile => ({
     ...profile,
-    ansMode: Number.isFinite(profile.ansMode)
-      ? Math.max(0, Math.min(4, Number(profile.ansMode)))
-      : 3,
+    denoise: normalizeDenoise(profile.denoise),
     nativeInput: typeof profile.nativeInput === 'string' ? profile.nativeInput : '',
   })
   if (settings.audioProfiles.length > 0) {
@@ -418,9 +423,7 @@ export function loadSettings(): Settings {
     const result: Settings = {
       ...defaultSettings,
       ...parsed,
-      ansMode: Number.isFinite(parsed.ansMode)
-        ? Math.max(0, Math.min(4, Number(parsed.ansMode)))
-        : defaultSettings.ansMode,
+      denoise: normalizeDenoise(parsed.denoise),
       nativeInput: typeof parsed.nativeInput === 'string' ? parsed.nativeInput : '',
       outputDevice:
         (legacyDevice(parsed.outputDevice) as string) ?? defaultSettings.outputDevice,

@@ -15,9 +15,9 @@ RaySpeak 是一个 Windows 桌面 TeamSpeak 3 第三方客户端：
 文字/私聊消息、头像、频道/服务器/组图标、频道文件传输、成员管理、Opus 语音收发、
 `ray://` 深链邀请、自定义右键菜单、主题与设置、**加密频道加入（`cpw` 哈希）**、
 成员进出提示音、房间头部在线状态与深浅色快捷键、轮廓化外观预设与高对比模式、
-头像与联系人目录本地持久化、**可切换的音频配置档**、**火山 veRTC AI 降噪采集
-（麦克风只由 Rust 独占，门控/编码/发包统一在 Rust）**、麦克风诊断（`--mic-diag` /
-`--mic-scan` / `--audio-status`）、
+头像与联系人目录本地持久化、**可切换的音频配置档**、**火山 veRTC 内部采集 + 本地
+RNNoise 降噪（麦克风只由 Rust 独占，降噪/门控/编码/发包统一在 Rust）**、
+麦克风诊断（`--mic-diag` / `--mic-scan` / `--audio-status` / `--ans-probe`）、
 **屏幕共享独立页面（EasyTier 组网 + 原生 WGC 采集 + WebRTC，不经 TeamSpeak 服务器）**。
 
 「共享」与「文件」的房间入口当前**暂时隐藏**（命令、弹窗与设置项都还在），
@@ -199,12 +199,17 @@ TeamSpeak 服务器
     前端**不做任何采集**。**门控、编码、`Client::send_voice` 都在 Rust**，
     不要在 `useVoice.ts` 里重新加 getUserMedia/编码器/VAD。
     浏览器采集（`audio_push_frame` + WebView AudioWorklet）已在 0.4 整体删除；
-    不要再加回来——AI 降噪只作用于 SDK 自己的采集器，外部推帧时 AI 档输出数字静音。
+    不要再加回来——设备/时钟/AEC 只保留一套，语义唯一。
+    - 降噪不用 veRTC 的 AINS：`setAnsMode` 在只取 `onRecordAudioFrame`（不进房）时
+      不作用于回调帧（`--ans-probe` 实测 0/3/4 三档电平一致）；进房会产生 RTC 时长
+      （按房间内用户计时），因此降噪由本地 `process/rnnoise.rs`（`nnnoiseless`）完成，
+      链序 高通 → RNNoise → 门控 → 编码，音乐模式跳过。
+      配置字段是 `denoise`（`off` / `rnnoise`，`dfn` 预留 DeepFilterNet3）。
     - `AudioService` 只有一个后台线程，配置走命令通道；`send_voice` 必须在锁外调用。
     - 设备 ID 只存 `nativeInput`（veRTC ID）；Rust 找不到指定设备时直接报错，
       绝不悄悄回落系统默认，错误经 `audio_stats.error` / `audio_status.error` 上报。
     - 采集失败（SDK/DLL/AppId/设备）时没有兜底：麦克风不可用，设置页诊断卡显示原因。
-    - 自听与底噪校准走 `audio_set_monitor`：采集线程把「高通后、门控前」的帧经
+    - 自听与底噪校准走 `audio_set_monitor`：采集线程把「高通 + 降噪后、门控前」的帧经
       `ts://mic-monitor` 推给设置页播放/计量，未连接也能临时开麦。
       **不要**再让设置页用 `getUserMedia` 测麦克风——那会读到另一支设备，
       与实际发送不一致（这次就是因此重做的）。
@@ -222,7 +227,7 @@ TeamSpeak 服务器
 19. **音频配置档（`audioProfiles`）是音频设置的唯一持久化形态**：16 个音频字段
     会即时写回当前配置档（`App.tsx` 的 `updateSettings` + `captureAudioProfile`），
     切换配置档走 `audioProfilePatch`。新增音频设置项时必须同步加进
-    `AUDIO_PROFILE_KEYS`（例如 `ansMode`），否则它不会随配置档保存。
+    `AUDIO_PROFILE_KEYS`（例如 `denoise`），否则它不会随配置档保存。
 20. **个人简介必须用 `clientedit`**：`clientupdate` 只接受昵称/静音/头像等字段，
     传 `client_description` 不会报错但也完全不生效。正确写法是
     `clientedit clid=<self> client_description=...`（权限
@@ -338,7 +343,7 @@ vendor 补丁需要随 crate 升级维护、屏幕共享无中继树。
 ```bash
 npm run typecheck
 npm run easytier:fetch   # 首次构建/打包前
-npm run volc:fetch       # 首次构建/打包前（音频 AI 降噪）
+npm run volc:fetch       # 首次构建/打包前（veRTC 采集 SDK）
 cd src-tauri && cargo test --lib && cargo check
 npm run app:build
 ```

@@ -221,24 +221,27 @@ VolcCapture ─► ProcessorChain(高通) ─► VoiceGate ─► Encoder ─►
 | `config.rs` | `AudioConfig`（camelCase，整体下发，不做增量补丁） |
 | `capture/mod.rs` | `Capture` trait、`Frame`（48 kHz / 单声道 / f32 / 20 ms） |
 | `capture/volc.rs` | 火山 veRTC 内部采集，经 `audio_volc.rs` + `shim/volc_audio.cc` 调用 SDK |
-| `process/` | `Processor` 链：`HighPass`、DFN 插槽（`NoiseGate` 仅供 `--mic-diag`） |
+| `process/` | `Processor` 链：`HighPass`、`RnNoiseProcessor`（DFN 插槽预留；`NoiseGate` 仅供 `--mic-diag`） |
 | `gate.rs` | `VoiceGate`：vad / ptt / open、保持时长、开闸前预录、起停淡入淡出 |
 | `encode.rs` | `audiopus` 编码（10/20/40/60 ms，音乐模式立体声与 codec 5） |
 | `stats.rs` | `AudioStats`（含 `error`）+ `AudioStatus` |
 
-- **采集**：`veRTC` 管理设备与 3A，`setAnsMode(0..4)` 控制降噪，
-  3 = AINS（`common_ainr.model` + `crn.model`）。消息回调只把 i16 转成
-  f32 压进 lock-free ringbuf，Rust 侧 20 ms 取一帧。
+- **采集**：`veRTC` 管理设备与 3A。消息回调只把 i16 转成
+  f32 压进 lock-free ringbuf，Rust 侧 20 ms 取一帧。`ansMode` 固定为 0：
+  AINS 需要 joinRoom 后的房间 profile，进房会产生 RTC 时长，因此不启用。
+- **降噪**：`process/rnnoise.rs` 用 `nnnoiseless`（RNNoise 纯 Rust 移植）在本地处理，
+  480 点分块、10 ms 前瞻；链序 高通 → RNNoise → 门控 → 编码。音乐模式跳过降噪。
+  `denoise` 取 `off` / `rnnoise`，`dfn` 为 DeepFilterNet3 预留。
 - **失败即静音**：SDK 缺失、AppId 缺失、设备被独占时采集直接失败，
   错误写入 `audio_stats.error` / `audio_status.error`，设置页诊断卡显示原因；
-  不提供浏览器兜底（AI 降噪只作用于 SDK 自己的采集器，保留第二条链路只会语义分叉）。
+  不提供浏览器兜底——设备管理与时钟只保留一套，语义唯一。
 - **门控**：`vad` 阈值由前端按「自动/手动」算好后下发；`hold` 内保持开闸；
   关闸帧做 10 ms 淡出，开闸时把最多 `preroll_ms` 的预录拼进首帧。
 - **设备**：只存 veRTC 设备 ID（`nativeInput`）；找不到指定设备时直接报错。
 - **诊断**：`ts://mic-activity` 驱动说话绿圈与设置页电平条；`audio_stats` 暴露
   `micActive / micDevice / micRate / micLevelDb / micGate / micFrames / micOverruns /
-  ansMode / error`。`--mic-diag` / `--mic-scan` 同样走 veRTC 采集。
-- **自听与校准**：`audio_set_monitor` 打开后，采集线程把每帧（高通后、门控前）
+  denoise / error`。`--mic-diag` / `--mic-scan` 同样走 veRTC 采集。
+- **自听与校准**：`audio_set_monitor` 打开后，采集线程把每帧（高通 + 降噪后、门控前）
   经 `ts://mic-monitor` 发给设置页播放并计算电平；未连接也能临时开麦。
   这样「听到的麦克风」与「发送的麦克风」永远是同一支、同一条链。
 - **播放**：只有 WebView 一条路径（Chromium 音频栈 + WebCodecs Opus）；接收侧按
@@ -247,9 +250,9 @@ VolcCapture ─► ProcessorChain(高通) ─► VoiceGate ─► Encoder ─►
 > SDK 以 `LOAD_WITH_ALTERED_SEARCH_PATH` 从 `resources/volc` 加载，并延迟绑定
 > `VolcEngineRTC.dll`；重命名 DLL 后进程仍能启动，但麦克风不可用。
 
-**为什么删掉 cpal / SpeexDSP / RNNoise / 浏览器采集**：AI 降噪只作用于 veRTC
-自己的采集器（外部推帧时 AI 档输出数字静音），其他链路要么拿不到 AI 降噪，
-要么带来设备管理与时钟漂移问题。现在只有一条采集链路，语义唯一。
+**为什么删掉 cpal / SpeexDSP / 浏览器采集**：veRTC 只负责设备与 3A；AINS 需要
+joinRoom（会消耗 RTC 时长），降噪改由本地 RNNoise 完成。保留第二条采集链路只会带来
+设备管理与时钟漂移问题。现在只有一条采集链路，语义唯一。
 
 ### 屏幕共享（独立页面）
 

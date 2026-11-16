@@ -1197,29 +1197,23 @@ export function SettingsPage({
                 )}
               </SetCard>
 
-              <SetCard title="降噪与处理" desc="AINS 与 3A 由 veRTC 采集器完成，本地只保留高通">
+              <SetCard
+                title="降噪与处理"
+                desc="降噪在本地 Rust 处理链完成；自听与发送走同一条链"
+              >
                 <SettingRow
-                  title="AI 降噪（火山 AINS）"
-                  desc="开启后使用 SDK 的神经网络降噪，与 NN 同代同族"
+                  title="降噪方式"
+                  desc="RNNoise 做神经网络降噪；音乐模式会自动跳过"
                 >
-                  <Switch
-                    checked={settings.ansMode > 0}
-                    onChange={(value) =>
-                      onChange({ ansMode: value ? settings.ansMode || 3 : 0 })
-                    }
-                  />
-                </SettingRow>
-                <SettingRow title="降噪档位" desc="档位越高抑制越强；3 为 AI 降噪">
                   <Select
-                    value={String(settings.ansMode)}
+                    value={settings.denoise}
                     options={[
-                      { value: '0', label: '关闭' },
-                      { value: '1', label: '低' },
-                      { value: '2', label: '中' },
-                      { value: '3', label: 'AI · 高（推荐）' },
-                      { value: '4', label: 'AI · 更高' },
+                      { value: 'rnnoise', label: 'RNNoise · 神经网络' },
+                      { value: 'off', label: '关闭' },
                     ]}
-                    onChange={(value) => onChange({ ansMode: Number(value) })}
+                    onChange={(value) =>
+                      onChange({ denoise: value as Settings['denoise'] })
+                    }
                   />
                 </SettingRow>
                 <SettingRow
@@ -1232,8 +1226,9 @@ export function SettingsPage({
                   />
                 </SettingRow>
                 <p className="set-note">
-                  回声消除与自动增益由 veRTC 内部采集固定启用，不单独提供开关；
-                  「自听」听到的就是 SDK 降噪（+ 可选高通）之后、门控之前的信号。
+                  veRTC 的 AINS 只在进房链路上生效，本应用不进房（不产生 RTC 时长），
+                  因此降噪改用本地的 RNNoise。顺序：高通 → RNNoise → 门控 → 编码。
+                  回声消除/自动增益仍由 veRTC 采集侧处理。
                 </p>
               </SetCard>
 
@@ -1405,7 +1400,9 @@ export function SettingsPage({
                     className={`status-chip ${nativeStats?.micActive ? 'online' : 'unsupported'}`}
                   >
                     {nativeStats?.micActive
-                      ? `火山 veRTC · ANS ${nativeStats.ansMode}`
+                      ? `火山 veRTC · 降噪 ${
+                          nativeStats.denoise === 'rnnoise' ? 'RNNoise' : '关闭'
+                        }`
                       : nativeStats?.error
                         ? '启动失败'
                         : '未启动'}

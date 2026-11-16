@@ -2168,7 +2168,7 @@ export default function App() {
           frameSize: settings.frameSize,
           stereo: settings.musicMode,
           highPass: settings.highPass,
-          ansMode: settings.ansMode,
+          denoise: settings.denoise,
         })
         .catch(() => {})
     }, 120)
@@ -2190,7 +2190,7 @@ export default function App() {
     settings.bitrate,
     settings.frameSize,
     settings.highPass,
-    settings.ansMode,
+    settings.denoise,
   ])
 
   useEffect(() => {

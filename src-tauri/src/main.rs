@@ -40,5 +40,14 @@ fn main() {
         println!("{report}");
         return;
     }
+    // 排查 ansMode 是否真的作用在采集回调上：同一设备依次录 0/3/4 档。
+    if let Some(index) = std::env::args().position(|arg| arg == "--ans-probe") {
+        let seconds = std::env::args()
+            .nth(index + 1)
+            .and_then(|value| value.parse::<f32>().ok())
+            .unwrap_or(2.5);
+        println!("{}", rayspeak_lib::ans_probe(seconds));
+        return;
+    }
     rayspeak_lib::run()
 }

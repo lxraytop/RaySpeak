@@ -27,6 +27,7 @@ pub use config::AudioConfig;
 use encode::Encoder;
 use gate::{GateConfig, GateMode, VoiceGate};
 use process::filters::HighPass;
+use process::rnnoise::RnNoiseProcessor;
 use process::Chain;
 pub use stats::{AudioStats, AudioStatus};
 
@@ -238,26 +239,23 @@ impl EngineState {
             || (previous.vad_threshold - self.config.vad_threshold).abs() > 0.001
             || previous.voice_hold_ms != self.config.voice_hold_ms
             || previous.preroll_ms != self.config.preroll_ms;
-        let ans_changed = previous.ans_mode != self.config.ans_mode;
+        let chain_changed = previous.high_pass != self.config.high_pass
+            || previous.denoise != self.config.denoise
+            || previous.music_mode != self.config.music_mode;
 
         if self.capture.is_none() || device_changed {
             self.rebuild_capture();
-        } else {
-            if gain_changed {
-                if let Some(capture) = self.capture.as_mut() {
-                    capture.set_gain(self.config.input_volume);
-                }
-            }
-            if ans_changed {
-                if let Some(capture) = self.capture.as_mut() {
-                    let _ = capture.set_ans(self.config.ans_mode);
-                }
+        } else if gain_changed {
+            if let Some(capture) = self.capture.as_mut() {
+                capture.set_gain(self.config.input_volume);
             }
         }
         if encoder_changed || self.encoder.is_none() {
             self.encoder = Encoder::new(&self.config).ok();
         }
-        self.chain = self.build_chain();
+        if chain_changed || self.chain.is_empty() {
+            self.chain = self.build_chain();
+        }
         if gate_changed {
             self.gate.configure(self.gate_config());
         }
@@ -277,6 +275,14 @@ impl EngineState {
         let mut chain = Chain::new();
         if self.config.high_pass {
             chain.push(Box::new(HighPass::new()));
+        }
+        // 音乐模式跳过语音降噪，避免把人声/乐器当成噪声压掉。
+        if !self.config.music_mode {
+            match self.config.denoise.as_str() {
+                "rnnoise" => chain.push(Box::new(RnNoiseProcessor::new())),
+                // dfn 预留：模型接入前不创建处理器。
+                _ => {}
+            }
         }
         chain
     }
@@ -299,7 +305,6 @@ impl EngineState {
         }
         if ready {
             capture.set_gain(self.config.input_volume);
-            let _ = capture.set_ans(self.config.ans_mode);
             match capture.start() {
                 Ok(()) => self.capture = Some(capture),
                 Err(error) => self.error = Some(error),
@@ -420,7 +425,11 @@ impl EngineState {
             stats.mic_gate = self.gate.is_open();
             stats.mic_frames = self.frames;
             stats.mic_overruns = overruns;
-            stats.ans_mode = self.config.ans_mode;
+            stats.denoise = if self.config.music_mode {
+                "off".to_string()
+            } else {
+                self.config.denoise.clone()
+            };
             stats.error = self.error.clone();
         }
     }

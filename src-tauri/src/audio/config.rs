@@ -28,8 +28,8 @@ fn default_true() -> bool {
     true
 }
 
-fn default_ans() -> i32 {
-    3
+fn default_denoise() -> String {
+    "rnnoise".to_string()
 }
 
 fn default_preroll() -> u32 {
@@ -68,9 +68,9 @@ pub struct AudioConfig {
     pub stereo: bool,
     #[serde(default = "default_true")]
     pub high_pass: bool,
-    /// veRTC 降噪档位：0 关闭 / 1 低 / 2 中 / 3 AI / 4 更高
-    #[serde(default = "default_ans")]
-    pub ans_mode: i32,
+    /// off | rnnoise | dfn（dfn 预留）
+    #[serde(default = "default_denoise")]
+    pub denoise: String,
     /// 开闸前补发多少毫秒的缓存音频
     #[serde(default = "default_preroll")]
     pub preroll_ms: u32,
@@ -91,7 +91,7 @@ impl Default for AudioConfig {
             music_mode: false,
             stereo: false,
             high_pass: true,
-            ans_mode: default_ans(),
+            denoise: default_denoise(),
             preroll_ms: default_preroll(),
         }
     }
@@ -114,7 +114,11 @@ impl AudioConfig {
             10 | 20 | 40 | 60 => self.frame_size,
             _ => 20,
         };
-        self.ans_mode = self.ans_mode.clamp(0, 4);
+        self.denoise = match self.denoise.as_str() {
+            "off" => "off".to_string(),
+            "dfn" => "dfn".to_string(),
+            _ => "rnnoise".to_string(),
+        };
         self.preroll_ms = self.preroll_ms.clamp(0, 400);
         self
     }

@@ -145,12 +145,62 @@ pub fn scan_devices(seconds: f32) -> String {
     .to_string()
 }
 
+/// 对比不同 ansMode 下回调帧的电平：用于确认 AINS 是否真的作用在
+/// `onRecordAudioFrame` 上（自听听到的也来自这里）。
+pub fn ans_probe(seconds: f32) -> String {
+    let seconds = seconds.clamp(1.0, 10.0);
+    let device = crate::audio::capture::volc::list_devices(None)
+        .ok()
+        .and_then(|devices| devices.into_iter().find(|device| device.is_default));
+    let mut rows = Vec::new();
+    for mode in [0, 3, 4] {
+        let row = match record_with_ans(device.as_ref().map(|d| d.id.as_str()), seconds, mode) {
+            Ok((_, samples, set_err)) => {
+                let rms = (samples
+                    .iter()
+                    .map(|v| (*v as f64) * (*v as f64))
+                    .sum::<f64>()
+                    / samples.len().max(1) as f64)
+                    .sqrt() as f32;
+                let peak = samples.iter().fold(0.0f32, |acc, v| acc.max(v.abs()));
+                json!({
+                    "ansMode": mode,
+                    "samples": samples.len(),
+                    "rmsDbfs": round1(db(rms)),
+                    "peakDbfs": round1(db(peak)),
+                    "setAnsError": set_err,
+                })
+            }
+            Err(error) => json!({ "ansMode": mode, "error": error }),
+        };
+        rows.push(row);
+    }
+    json!({
+        "ok": true,
+        "device": device.map(|d| d.name).unwrap_or_else(|| "系统默认".into()),
+        "seconds": seconds,
+        "rows": rows,
+    })
+    .to_string()
+}
+
 fn record(device: Option<&str>, seconds: f32) -> Result<(String, Vec<f32>), String> {
+    record_with_ans(device, seconds, 3).map(|(name, samples, _)| (name, samples))
+}
+
+fn record_with_ans(
+    device: Option<&str>,
+    seconds: f32,
+    ans_mode: i32,
+) -> Result<(String, Vec<f32>, Option<String>), String> {
     let mut capture = crate::audio::capture::volc::VolcCapture::new(None);
     if let Some(device) = device {
         capture.select_device(device)?;
     }
+    capture.set_ans(ans_mode)?;
     capture.start()?;
+    // 起来后再设一次，回报 SDK 是否接受该档位（未进房时 AI 档可能被忽略）。
+    let set_err = capture.set_ans(ans_mode).err();
     let mut samples = Vec::with_capacity((RATE as f32 * seconds) as usize);
     let target = (RATE as f32 * seconds) as usize;
     let deadline = Instant::now() + Duration::from_secs_f32(seconds + 3.0);
@@ -167,7 +217,7 @@ fn record(device: Option<&str>, seconds: f32) -> Result<(String, Vec<f32>), Stri
     if samples.is_empty() {
         return Err("没有采集到任何样本（设备被占用、静音或 SDK 未出帧）".to_string());
     }
-    Ok((name, samples))
+    Ok((name, samples, set_err))
 }
 
 fn analyze(samples: &[f32], rate: f32) -> Value {

@@ -11,7 +11,8 @@ pub struct AudioStats {
     pub mic_gate: bool,
     pub mic_frames: u64,
     pub mic_overruns: u64,
-    pub ans_mode: i32,
+    /// 生效的降噪：off / rnnoise / dfn
+    pub denoise: String,
     /// 采集启动失败的原因；成功时为 None
     pub error: Option<String>,
 }

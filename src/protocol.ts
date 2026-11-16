@@ -134,7 +134,7 @@ export interface AudioConfig {
   frameSize: number
   stereo: boolean
   highPass: boolean
-  ansMode: number
+  denoise: 'off' | 'rnnoise' | 'dfn'
 }
 
 export interface NativeAudioClientStats {
@@ -152,7 +152,7 @@ export interface AudioStats {
   micGate: boolean
   micFrames: number
   micOverruns: number
-  ansMode: number
+  denoise: string
   error: string | null
 }
 

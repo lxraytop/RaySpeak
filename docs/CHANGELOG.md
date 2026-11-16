@@ -16,8 +16,8 @@ TeamSpeak 协议、`Client::send_voice` 的包格式与调用时序、屏幕共�
 - `VoiceGate` 承接 VAD / PTT / 常开、保持时长、开闸前预录（`preroll_ms`）与起停淡入淡出。
 - 前端 `useVoice.ts` 删除编码器、VAD、预滚与电平计算，只保留播放
   （Opus 解码、重排、抖动缓冲、每用户增益）。
-- 删除 `cpal`、`aec-rs-sys`（SpeexDSP）、`nnnoiseless`（RNNoise）、`resample_into`
-  与 ±0.5% 时钟漂移伺服；构建不再需要 libclang。
+- 删除 `cpal`、`aec-rs-sys`（SpeexDSP）、`resample_into` 与 ±0.5% 时钟漂移伺服；
+  构建不再需要 libclang。降噪改回本地 RNNoise（`nnnoiseless`，见下）。
 
 ### 采集只有 veRTC 一条链路（浏览器采集已移除）
 
@@ -25,7 +25,8 @@ TeamSpeak 协议、`Client::send_voice` 的包格式与调用时序、屏幕共�
   `onRecordAudioFrame`；回调线程只做 i16→f32 与 ringbuf 写入，不加锁不分配。
 - `audio_volc.rs` 用 `LOAD_WITH_ALTERED_SEARCH_PATH` 从 `resources/volc` 加载 DLL，
   构建期 `/DELAYLOAD:VolcEngineRTC.dll`：DLL 缺失时进程仍能启动，但麦克风不可用。
-- `setAnsMode(0..4)` 控制降噪，默认 3（AINS：`common_ainr.model` + `crn.model`）。
+- 采集器保持 `ansMode=0`：AINS 需要 joinRoom 后的房间 profile 才生效，
+  而进房会消耗 RTC 时长（见「降噪」一节）。
   AppId 只从 `RAYSPEAK_VOLC_APPID` 或 `resources/volc/appid.txt` 读取，不入库不落日志。
 - **移除浏览器回退**：删除 `capture/webview.rs`、`audio_push_frame`、`ts://audio-backend`
   与前端 `getUserMedia` 采集。采集失败（SDK/AppId/设备）时错误写入
@@ -40,17 +41,30 @@ TeamSpeak 协议、`Client::send_voice` 的包格式与调用时序、屏幕共�
 - 「本地测试 / 自听」合并为一个「自听」开关；校准从点击开始采集 1.8 秒的
   真实帧，取 20% 分位作为底噪，失败时明确提示没有收到采集帧。
 - 卡片重新划分：麦克风（设备 / 增益 / 电平 / 自听 / 校准 / 全设备检测）、
-  降噪与处理（AINS + 高通）、扬声器、输入方式、编码与网络、采集诊断。
+  降噪与处理（RNNoise / 高通）、扬声器、输入方式、编码与网络、采集诊断。
 - 删除已无用的 AudioWorklet（`src/audio/captureWorklet.ts`）、
   `scripts/audio-check.mjs` 与 `npm run audio:check`：它测的是已移除的浏览器采集链。
 
+### 降噪改为本地 RNNoise（AINS 在采集回调上不生效）
+
+- 复测 `--mic-diag` / `--ans-probe`：`setAnsMode(0/3/4)` 均返回成功，但同一静音样本
+  三档的输出峰值（−68.0 dBFS）与 RMS 几乎相同——AINS 依赖 joinRoom 后的
+  `RoomProfileType`，只取 `onRecordAudioFrame` 不进房时模型不会作用在回调帧上。
+- 进房会按「房间内有用户」计时计费（0.007 元/分钟，每个 AppID 每月 10,000 分钟免费），
+  与「本地采集不产生 RTC 时长」的约束冲突，因此不引入 joinRoom。
+- 改用 `nnnoiseless` 0.5（RNNoise 的纯 Rust 移植）：`process/rnnoise.rs` 以 480 点
+  分块处理、保留 10 ms 前瞻延迟，链序为 高通 → RNNoise → 门控 → 编码；
+  音乐模式自动跳过降噪。新增 3 项单测（帧长不变、静音保持静音、稳态噪声 ≥3 dB 衰减，
+  本机白噪声实测约 −6 dB）。
+- 配置字段 `ansMode` → `denoise`（`off` / `rnnoise`，`dfn` 预留 DeepFilterNet3）；
+  设置页改为「降噪方式」下拉，诊断卡显示当前降噪。
+
 ### 设置与配置
 
-- 新增「降噪与处理」卡片：AINS 开关 + 0..4 档位 + 高通；设备选择在「麦克风」卡片。
-- 移除只对浏览器链路有效的设置项：采集后端、降噪方式、门的深度、回声消除、
+- 移除只对浏览器链路有效的设置项：采集后端、门的深度、回声消除、
   自动增益、浏览器设备选择及其预设。
-- 配置档新增 `ansMode`（`AUDIO_PROFILE_KEYS` 现为 16 项）；
-  旧配置里的 `captureBackend`/`inputDevice`/`noiseSuppressor` 等字段升级时直接忽略，
+- 音频配置档字段为 `denoise`（`AUDIO_PROFILE_KEYS` 现为 16 项）；
+  旧配置里的 `captureBackend`/`inputDevice`/`ansMode` 等字段升级时直接忽略，
   `nativeMic: true` 的旧用户默认就落在 veRTC。
 
 ### 构建与打包
@@ -71,12 +85,12 @@ TeamSpeak 协议、`Client::send_voice` 的包格式与调用时序、屏幕共�
 
 - `--audio-status`：`compiled:true, dllLoaded:true, appId:true`；
   缺少 `openh264-4.dll` 时报 `0x8007007E`，补 DLL 后恢复。
-- `--mic-diag 3`：144000 样本 / 3 s，设备名正确，SDK 打印 ByteNN 3.4.26（模型已加载）；
-  静音房间 raw −74.7 dBFS → AI 档 −78.3 dBFS。
+- `--ans-probe 3`：0/3/4 三档在同一静音样本上峰值均为 −68.0 dBFS，确认 AINS
+  未作用于采集回调（结论见「降噪」一节）。
 - 重命名 `VolcEngineRTC.dll` 后冷启动：`--audio-status` 报错但不崩溃；
   移除回退后表现为「麦克风不可用」，进程与播放不受影响。
-- 移除浏览器采集后：`npm run typecheck`、`cargo test --lib`（33 项）通过；
-  设置页在 `?screen=settings&section=audio&demo=1` 下只剩 veRTC 设备/AI 降噪/高通，
+- 移除浏览器采集 + 改用 RNNoise 后：`npm run typecheck`、`cargo test --lib`（36 项）通过；
+  设置页在 `?screen=settings&section=audio&demo=1` 下只剩 veRTC 设备/降噪方式/高通，
   无残留的浏览器选项；自听/校准与发送共用同一设备（`ts://mic-monitor`）。
 - `npm run app:build` 成功（release 3m12s；NSIS 包 36.8 MiB）。
   `target/release/rayspeak.exe --audio-status` 在「exe 同目录放 `volc/`」的安装布局下

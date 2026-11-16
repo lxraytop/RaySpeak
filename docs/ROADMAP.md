@@ -75,26 +75,27 @@ Rust 侧可为 `build_snapshot`、`server_info_from_properties`、
 采集侧已完成重构（分支 `feat/audio-rewrite`，协议见 `TASK-audio-rewrite.md`）：
 
 - 单一 Rust 管线：`audio::{config,gate,encode,stats}` +
-  `audio/capture/volc` + `audio/process/{filters,dfn}`。
+  `audio/capture/volc` + `audio/process/{filters,rnnoise}`。
   采集 → 处理链 → 门控 → Opus 编码 → `Client::send_voice` 全在 Rust 侧，
   `useVoice.ts` 只负责播放。
 - 采集只有火山 veRTC 内部采集（`shim/volc_audio.cc` + 延迟加载
-  `VolcEngineRTC.dll`），AI 降噪（AINS）在 SDK 内部按 `ans_mode` 生效；
-  回调只做 i16→f32 入 ringbuf，20ms 帧拆成 480 样本块供编码器。
+  `VolcEngineRTC.dll`）；回调只做 i16→f32 入 ringbuf，20ms 帧拆成 480 样本块。
+- 降噪是本地 RNNoise（`nnnoiseless`）：`setAnsMode` 在只取采集回调、不进房时
+  不作用于帧（0/3/4 档实测一致），进房又会消耗 RTC 时长，因此不用 AINS。
 - 浏览器采集（`getUserMedia` + `audio_push_frame`）已整体移除：
   SDK/AppId/设备任一失败时麦克风不可用，设置页诊断卡显示原因。
-- 已删除：`cpal` 设备采集、`aec-rs-sys`/SpeexDSP、`nnnoiseless`（RNNoise）、
-  线性重采样与 ±0.5% 时钟漂移伺服（48kHz/单声道由 SDK 负责）。
+- 已删除：`cpal` 设备采集、`aec-rs-sys`/SpeexDSP、线性重采样与 ±0.5% 时钟漂移伺服
+  （48kHz/单声道由 SDK 负责）。
 
 仍待做（按收益排序）：
 
 - **S0 基线未录制**：重构前后的录音对比需要用户硬件参与，
   仓库里没有基线 WAV；`--mic-diag` 目前只能产出重构后的样本。
-- **真机听感验收**：AINS 0–4 档主观差异、PTT/VAD 延迟手感。数值自检证明不了听感。
+- **真机听感验收**：RNNoise 开/关与高通的听感、PTT/VAD 延迟手感。数值自检证明不了听感。
 - **延迟/CPU 实测**：P95 端到端延迟与采集线程 CPU 尚未在真机测量。
 - **打包后资源路径**：NSIS 安装包的 `resources/volc` 定位已按 Tauri
   resource dir 实现，但未在安装版本上验证。
-- **DeepFilterNet**：`process/dfn.rs` 只是占位，未接入模型。
+- **DeepFilterNet3**：`denoise = 'dfn'` 只是预留，`process/dfn.rs` 未接入模型。
 - **弱网**：按丢包率动态调码率与 FEC；音乐模式更高码率立体声。
 - **兼容性**：解码 Speex/CELT（codec 0–3），覆盖使用旧编码的成员。
 - **采集兜底**：是否在 SDK 不可用时提供「无麦克风也可听」之外的能力

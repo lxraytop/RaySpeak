@@ -46,12 +46,13 @@ Visual Studio BuildTools 自带的 CMake，并设置 `CMAKE_POLICY_VERSION_MINIM
 同时把 BuildTools 的 `cl.exe` 与 Windows SDK 的 `rc.exe` 目录补进 `PATH`，
 普通 PowerShell/CMD 也能直接构建。
 
-`cpal`、`aec-rs-sys`、`nnnoiseless` 已在 0.4 移除，构建不再需要 CMake 之外的
-SpeexDSP/RNNoise 依赖，也不再需要 `libclang`（bindgen）。libopus 仍以静态库链接。
+`cpal`、`aec-rs-sys` 已在 0.4 移除，构建不再需要 SpeexDSP，也不再需要
+`libclang`（bindgen）。降噪用纯 Rust 的 `nnnoiseless`，无额外系统依赖；
+libopus 仍以静态库链接。
 
 ### 火山 veRTC SDK（可选）
 
-AI 降噪依赖火山 veRTC，SDK 不入库（约 67 MB）：
+麦克风采集依赖火山 veRTC（降噪在本地 Rust 链完成），SDK 不入库（约 67 MB）：
 
 ```bash
 npm run volc:fetch                 # 默认从 ../_volc_probe/verify 复制
