@@ -1152,6 +1152,7 @@ export function SettingsPage({
                   「校准底噪」用同一支麦克风采集 1.8 秒，取 20% 分位电平作为环境底噪
                   （当前 {settings.noiseFloorDb} dBFS），自动阈值 = 底噪 + 9 dB
                   （{autoVadThreshold(settings.noiseFloorDb)} dBFS）。
+                  自听会走扬声器，建议戴耳机以免啸叫。
                 </p>
                 {monitorRequested && monitorDb !== null && monitorDb < -60 && (
                   <p className="set-note warn">
