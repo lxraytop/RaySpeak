@@ -746,11 +746,11 @@ export function SettingsPage({
     : !audioStatus
       ? '检测中…'
       : !audioStatus.volc.compiled
-        ? '当前构建未包含火山 SDK'
+        ? '当前构建未包含火山 SDK · 语音走浏览器采集（无 AI 降噪）'
         : !audioStatus.volc.appId
-          ? '缺少 AppId（RAYSPEAK_VOLC_APPID）'
+          ? '缺少 AppId · 语音走浏览器采集（无 AI 降噪）'
           : audioStatus.fallback
-            ? '火山采集启动失败，已回退浏览器'
+            ? '火山采集启动失败 · 已回退浏览器采集'
             : `SDK 已加载 · ${volcDevices.length} 个设备`
 
   const testNotification = async () => {
