@@ -353,9 +353,9 @@ export function effectiveVadThreshold(settings: Settings) {
     : settings.vadThreshold
 }
 
-/** 只接受已实现的降噪方式；dfn 在模型接入前不作为可选值。 */
+/** 只接受已实现的降噪方式。 */
 function normalizeDenoise(value: unknown): DenoiseMode {
-  return value === 'off' ? 'off' : 'rnnoise'
+  return value === 'off' || value === 'dfn' ? value : 'rnnoise'
 }
 
 /** 保证至少有一套配置，并且 activeProfileId 指向存在的配置。 */

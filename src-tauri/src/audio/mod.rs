@@ -26,6 +26,7 @@ use capture::{Capture, DeviceInfo};
 pub use config::AudioConfig;
 use encode::Encoder;
 use gate::{GateConfig, GateMode, VoiceGate};
+use process::dfn::DfnProcessor;
 use process::filters::HighPass;
 use process::rnnoise::RnNoiseProcessor;
 use process::Chain;
@@ -280,7 +281,7 @@ impl EngineState {
         if !self.config.music_mode {
             match self.config.denoise.as_str() {
                 "rnnoise" => chain.push(Box::new(RnNoiseProcessor::new())),
-                // dfn 预留：模型接入前不创建处理器。
+                "dfn" => chain.push(Box::new(DfnProcessor::new())),
                 _ => {}
             }
         }

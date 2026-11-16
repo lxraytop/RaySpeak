@@ -202,9 +202,11 @@ TeamSpeak 服务器
     不要再加回来——设备/时钟/AEC 只保留一套，语义唯一。
     - 降噪不用 veRTC 的 AINS：`setAnsMode` 在只取 `onRecordAudioFrame`（不进房）时
       不作用于回调帧（`--ans-probe` 实测 0/3/4 三档电平一致）；进房会产生 RTC 时长
-      （按房间内用户计时），因此降噪由本地 `process/rnnoise.rs`（`nnnoiseless`）完成，
-      链序 高通 → RNNoise → 门控 → 编码，音乐模式跳过。
-      配置字段是 `denoise`（`off` / `rnnoise`，`dfn` 预留 DeepFilterNet3）。
+      （按房间内用户计时），因此降噪由本地处理器完成，链序 高通 → 降噪 → 门控 → 编码，
+      音乐模式跳过。配置字段 `denoise` 取三种值：
+      `rnnoise`（`process/rnnoise.rs`，`nnnoiseless`，10 ms 前瞻、CPU 极低，默认）、
+      `dfn`（`process/dfn.rs`，`deep-filter-rt` 内嵌 DeepFilterNet3 模型，30 ms 延迟、
+      稳态噪声抑制更强）、`off`。
     - `AudioService` 只有一个后台线程，配置走命令通道；`send_voice` 必须在锁外调用。
     - 设备 ID 只存 `nativeInput`（veRTC ID）；Rust 找不到指定设备时直接报错，
       绝不悄悄回落系统默认，错误经 `audio_stats.error` / `audio_status.error` 上报。

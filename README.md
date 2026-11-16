@@ -41,9 +41,9 @@
 - 文件：列出、上传、下载、删除频道文件（系统文件对话框选择路径）
 - 统计：`serverrequestconnectioninfo` 轮询延迟，显示在标题栏与房间头部
 - 语音：WebCodecs Opus 编解码 + WebAudio
-  - 采集走火山 veRTC 内部采集，降噪在本地 Rust 链完成（RNNoise，可关闭），
-    回调入 ringbuf 后分帧 → 高通 → 降噪 → 门控 → Opus 编码 → `send_voice_data`；
-    SDK/AppId 不可用时麦克风不可用，设置页会显示原因
+  - 采集走火山 veRTC 内部采集，降噪在本地 Rust 链完成（RNNoise 低延迟 /
+    DeepFilterNet3 强降噪 / 关闭），回调入 ringbuf 后分帧 → 高通 → 降噪 → 门控 →
+    Opus 编码 → `send_voice_data`；SDK/AppId 不可用时麦克风不可用，设置页会显示原因
   - 收包 `ts://voice` → 每用户独立解码器 → 抖动缓冲后按用户音量播放
   - 本地静音 / 闭麦 / 单用户音量与本地静音，说话绿圈由收包时间和
     本地音量推导

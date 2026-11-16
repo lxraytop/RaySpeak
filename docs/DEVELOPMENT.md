@@ -47,8 +47,9 @@ Visual Studio BuildTools 自带的 CMake，并设置 `CMAKE_POLICY_VERSION_MINIM
 普通 PowerShell/CMD 也能直接构建。
 
 `cpal`、`aec-rs-sys` 已在 0.4 移除，构建不再需要 SpeexDSP，也不再需要
-`libclang`（bindgen）。降噪用纯 Rust 的 `nnnoiseless`，无额外系统依赖；
-libopus 仍以静态库链接。
+`libclang`（bindgen）。降噪模型不需要额外下载：RNNoise 随 `nnnoiseless`、
+DeepFilterNet3 随 `deep-filter-rt`（模型内嵌、tract 纯 Rust 推理）编译进二进制；
+首次编译会多出 tract 依赖（debug 约 2 分钟）。libopus 仍以静态库链接。
 
 ### 火山 veRTC SDK（可选）
 

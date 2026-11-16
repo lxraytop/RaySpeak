@@ -28,6 +28,9 @@ tauri-plugin-deep-link = "2"
 tauri-plugin-single-instance = { version = "2", features = ["deep-link"] }
 audiopus = { version = "0.3.0-rc.0", default-features = false, features = ["encoder", "decoder"] }
 nnnoiseless = { version = "0.5", default-features = false }
+# DeepFilterNet3 实时推理，模型内嵌、纯 Rust（tract），48 kHz / 480 点一跳。
+deep-filter-rt = "0.2"
+ndarray = "0.17"
 ringbuf = "0.6"
 rustfft = "6"
 sha2 = "0.10"

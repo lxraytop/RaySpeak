@@ -75,27 +75,52 @@ Rust 侧可为 `build_snapshot`、`server_info_from_properties`、
 采集侧已完成重构（分支 `feat/audio-rewrite`，协议见 `TASK-audio-rewrite.md`）：
 
 - 单一 Rust 管线：`audio::{config,gate,encode,stats}` +
-  `audio/capture/volc` + `audio/process/{filters,rnnoise}`。
+  `audio/capture/volc` + `audio/process/{filters,rnnoise,dfn}`。
   采集 → 处理链 → 门控 → Opus 编码 → `Client::send_voice` 全在 Rust 侧，
   `useVoice.ts` 只负责播放。
 - 采集只有火山 veRTC 内部采集（`shim/volc_audio.cc` + 延迟加载
   `VolcEngineRTC.dll`）；回调只做 i16→f32 入 ringbuf，20ms 帧拆成 480 样本块。
-- 降噪是本地 RNNoise（`nnnoiseless`）：`setAnsMode` 在只取采集回调、不进房时
-  不作用于帧（0/3/4 档实测一致），进房又会消耗 RTC 时长，因此不用 AINS。
+- 降噪是本地模型：`rnnoise`（`nnnoiseless`，10 ms 前瞻、CPU 极低）与
+  `dfn`（`deep-filter-rt` 内嵌 DeepFilterNet3，30 ms 延迟、抑制更强）。
+  `setAnsMode` 在只取采集回调、不进房时不出现在帧上（0/3/4 档实测一致），
+  进房又会消耗 RTC 时长，因此不用 AINS。
 - 浏览器采集（`getUserMedia` + `audio_push_frame`）已整体移除：
   SDK/AppId/设备任一失败时麦克风不可用，设置页诊断卡显示原因。
 - 已删除：`cpal` 设备采集、`aec-rs-sys`/SpeexDSP、线性重采样与 ±0.5% 时钟漂移伺服
   （48kHz/单声道由 SDK 负责）。
 
+### 降噪方案评估（2026-11）
+
+| 方案 | 48 kHz 原生 | 离线 | 许可/成本 | 结论 |
+|---|---|---|---|---|
+| DeepFilterNet3（`deep-filter-rt`） | 是 | 是 | MIT/Apache | 已接入（`dfn`） |
+| RNNoise（`nnnoiseless`） | 是 | 是 | BSD-3 | 已接入（默认） |
+| GTCRN | 否（16 kHz） | 是 | MIT | 唯一值得后续试验，需重采样 |
+| WebRTC APM NS | 内部 16 kHz | 是 | BSD-3 | 稳态噪声可用，瞬态与音乐差 |
+| FRCRN / DTLN / NSNet2 / ZipEnhancer | 否（16 kHz） | 是 | 各异 | 重采样损失高频，暂不引入 |
+| MossFormer2_SE_48K | 是 | 是 | Apache-2.0 | 15 s 窗、GB 级内存，不适合实时 |
+| NVIDIA Maxine / Krisp / Dolby.io | — | 是 | 闭源/GPU/按量 | 无法免费再分发 |
+| 火山 AINS / TRTC / Agora / 阿里 DingRTC | — | 需进房/云 | 配额或套餐 | 架构与成本都不合适 |
+
+结论：48 kHz 原生的离线方案只有 RNNoise 与 DeepFilterNet3；大厂没有
+「免费可再分发 + 离线 + CPU」的 Windows 降噪 SDK。若要再加一档，
+优先评估 GTCRN（MIT，比 RNNoise 强一档），但需要自建 48↔16 kHz 重采样，
+且音乐模式仍应直通。
+
 仍待做（按收益排序）：
 
 - **S0 基线未录制**：重构前后的录音对比需要用户硬件参与，
   仓库里没有基线 WAV；`--mic-diag` 目前只能产出重构后的样本。
-- **真机听感验收**：RNNoise 开/关与高通的听感、PTT/VAD 延迟手感。数值自检证明不了听感。
-- **延迟/CPU 实测**：P95 端到端延迟与采集线程 CPU 尚未在真机测量。
+- **真机听感验收**：RNNoise / DFN 开/关、键盘与风扇噪声、30 ms 延迟手感。
+  数值自检证明不了听感。
+- **延迟/CPU 实测**：P95 端到端延迟与采集线程 CPU 尚未在真机测量
+  （DFN 的 30 ms 与 ~2.5% 单核来自上游基准，需本地复核）。
 - **打包后资源路径**：NSIS 安装包的 `resources/volc` 定位已按 Tauri
   resource dir 实现，但未在安装版本上验证。
-- **DeepFilterNet3**：`denoise = 'dfn'` 只是预留，`process/dfn.rs` 未接入模型。
+- **降噪参数**：DFN 的衰减上限（`set_atten_lim`）与后置滤波未暴露给用户；
+  可在「强降噪」档提供强度选择。
+- **安装包体积**：内嵌 DFN 模型与 tract 使 NSIS 从 37 MiB 增至 49 MiB；
+  若在意体积，可评估 `[profile.release] strip` / LTO。
 - **弱网**：按丢包率动态调码率与 FEC；音乐模式更高码率立体声。
 - **兼容性**：解码 Speex/CELT（codec 0–3），覆盖使用旧编码的成员。
 - **采集兜底**：是否在 SDK 不可用时提供「无麦克风也可听」之外的能力

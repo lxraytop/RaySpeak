@@ -221,7 +221,7 @@ VolcCapture ─► ProcessorChain(高通) ─► VoiceGate ─► Encoder ─►
 | `config.rs` | `AudioConfig`（camelCase，整体下发，不做增量补丁） |
 | `capture/mod.rs` | `Capture` trait、`Frame`（48 kHz / 单声道 / f32 / 20 ms） |
 | `capture/volc.rs` | 火山 veRTC 内部采集，经 `audio_volc.rs` + `shim/volc_audio.cc` 调用 SDK |
-| `process/` | `Processor` 链：`HighPass`、`RnNoiseProcessor`（DFN 插槽预留；`NoiseGate` 仅供 `--mic-diag`） |
+| `process/` | `Processor` 链：`HighPass`、`RnNoiseProcessor`、`DfnProcessor`（`NoiseGate` 仅供 `--mic-diag`） |
 | `gate.rs` | `VoiceGate`：vad / ptt / open、保持时长、开闸前预录、起停淡入淡出 |
 | `encode.rs` | `audiopus` 编码（10/20/40/60 ms，音乐模式立体声与 codec 5） |
 | `stats.rs` | `AudioStats`（含 `error`）+ `AudioStatus` |
@@ -229,9 +229,12 @@ VolcCapture ─► ProcessorChain(高通) ─► VoiceGate ─► Encoder ─►
 - **采集**：`veRTC` 管理设备与 3A。消息回调只把 i16 转成
   f32 压进 lock-free ringbuf，Rust 侧 20 ms 取一帧。`ansMode` 固定为 0：
   AINS 需要 joinRoom 后的房间 profile，进房会产生 RTC 时长，因此不启用。
-- **降噪**：`process/rnnoise.rs` 用 `nnnoiseless`（RNNoise 纯 Rust 移植）在本地处理，
-  480 点分块、10 ms 前瞻；链序 高通 → RNNoise → 门控 → 编码。音乐模式跳过降噪。
-  `denoise` 取 `off` / `rnnoise`，`dfn` 为 DeepFilterNet3 预留。
+- **降噪**：两种本地模型，均由 `Processor` 链在 Rust 内执行，48 kHz 原生、音乐模式跳过：
+  `process/rnnoise.rs` 用 `nnnoiseless`（RNNoise），480 点分块、10 ms 前瞻、CPU 极低；
+  `process/dfn.rs` 用 `deep-filter-rt`（DeepFilterNet3，模型内嵌、tract 纯 Rust 推理），
+  480 点一跳，输出相对输入延迟 30 ms，release 约 2.5% 单核，稳态噪声抑制明显更强。
+  链序 高通 → 降噪 → 门控 → 编码；`denoise` 取 `off` / `rnnoise` / `dfn`。
+  DFN 模型解析失败时直通，不中断语音。
 - **失败即静音**：SDK 缺失、AppId 缺失、设备被独占时采集直接失败，
   错误写入 `audio_stats.error` / `audio_status.error`，设置页诊断卡显示原因；
   不提供浏览器兜底——设备管理与时钟只保留一套，语义唯一。

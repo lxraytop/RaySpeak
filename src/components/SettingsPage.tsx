@@ -1203,12 +1203,13 @@ export function SettingsPage({
               >
                 <SettingRow
                   title="降噪方式"
-                  desc="RNNoise 做神经网络降噪；音乐模式会自动跳过"
+                  desc="DeepFilterNet3 抑制更干净但多 30 ms 延迟；音乐模式会自动跳过"
                 >
                   <Select
                     value={settings.denoise}
                     options={[
-                      { value: 'rnnoise', label: 'RNNoise · 神经网络' },
+                      { value: 'rnnoise', label: 'RNNoise · 低延迟（推荐）' },
+                      { value: 'dfn', label: 'DeepFilterNet3 · 强降噪（+30 ms）' },
                       { value: 'off', label: '关闭' },
                     ]}
                     onChange={(value) =>
@@ -1227,8 +1228,8 @@ export function SettingsPage({
                 </SettingRow>
                 <p className="set-note">
                   veRTC 的 AINS 只在进房链路上生效，本应用不进房（不产生 RTC 时长），
-                  因此降噪改用本地的 RNNoise。顺序：高通 → RNNoise → 门控 → 编码。
-                  回声消除/自动增益仍由 veRTC 采集侧处理。
+                  因此降噪改用本地的 RNNoise / DeepFilterNet3。
+                  顺序：高通 → 降噪 → 门控 → 编码；回声消除/自动增益仍由 veRTC 采集侧处理。
                 </p>
               </SetCard>
 
@@ -1401,7 +1402,11 @@ export function SettingsPage({
                   >
                     {nativeStats?.micActive
                       ? `火山 veRTC · 降噪 ${
-                          nativeStats.denoise === 'rnnoise' ? 'RNNoise' : '关闭'
+                          nativeStats.denoise === 'rnnoise'
+                            ? 'RNNoise'
+                            : nativeStats.denoise === 'dfn'
+                              ? 'DeepFilterNet3'
+                              : '关闭'
                         }`
                       : nativeStats?.error
                         ? '启动失败'

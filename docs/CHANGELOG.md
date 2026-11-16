@@ -45,7 +45,7 @@ TeamSpeak 协议、`Client::send_voice` 的包格式与调用时序、屏幕共�
 - 删除已无用的 AudioWorklet（`src/audio/captureWorklet.ts`）、
   `scripts/audio-check.mjs` 与 `npm run audio:check`：它测的是已移除的浏览器采集链。
 
-### 降噪改为本地 RNNoise（AINS 在采集回调上不生效）
+### 降噪改为本地 RNNoise / DeepFilterNet3（AINS 在采集回调上不生效）
 
 - 复测 `--mic-diag` / `--ans-probe`：`setAnsMode(0/3/4)` 均返回成功，但同一静音样本
   三档的输出峰值（−68.0 dBFS）与 RMS 几乎相同——AINS 依赖 joinRoom 后的
@@ -56,7 +56,15 @@ TeamSpeak 协议、`Client::send_voice` 的包格式与调用时序、屏幕共�
   分块处理、保留 10 ms 前瞻延迟，链序为 高通 → RNNoise → 门控 → 编码；
   音乐模式自动跳过降噪。新增 3 项单测（帧长不变、静音保持静音、稳态噪声 ≥3 dB 衰减，
   本机白噪声实测约 −6 dB）。
-- 配置字段 `ansMode` → `denoise`（`off` / `rnnoise`，`dfn` 预留 DeepFilterNet3）；
+- 新增 `dfn` 选项：`deep-filter-rt` 0.2（DeepFilterNet3 推理，模型内嵌、tract 纯 Rust），
+  48 kHz、480 点一跳，输出延迟 30 ms，release 约 2.5% 单核；模型解析失败时直通。
+  设置页提供「RNNoise · 低延迟（推荐）」/「DeepFilterNet3 · 强降噪（+30 ms）」/「关闭」。
+- 降噪方案调研（2026-11）：大厂（火山 AINS、腾讯 TRTC、Agora、阿里 DingRTC、
+  NVIDIA Maxine、Krisp、Dolby.io）全部需要进房、云 API、配额或商业授权，
+  没有「免费可再分发 + 离线 + Windows CPU」的 SDK；开源里 48 kHz 原生的只有
+  RNNoise 与 DeepFilterNet3，GTCRN/FRCRN/DTLN 等为 16 kHz，需重采样且丢失
+  8 kHz 以上（齿音、气声），暂不引入。
+- 配置字段 `ansMode` → `denoise`（`off` / `rnnoise` / `dfn`）；
   设置页改为「降噪方式」下拉，诊断卡显示当前降噪。
 
 ### 设置与配置
@@ -89,10 +97,12 @@ TeamSpeak 协议、`Client::send_voice` 的包格式与调用时序、屏幕共�
   未作用于采集回调（结论见「降噪」一节）。
 - 重命名 `VolcEngineRTC.dll` 后冷启动：`--audio-status` 报错但不崩溃；
   移除回退后表现为「麦克风不可用」，进程与播放不受影响。
-- 移除浏览器采集 + 改用 RNNoise 后：`npm run typecheck`、`cargo test --lib`（36 项）通过；
+- 移除浏览器采集 + 改用本地降噪后：`npm run typecheck`、`cargo test --lib`（39 项）通过；
+  降噪单测覆盖帧长/静音/稳态噪声衰减（RNNoise 约 −6 dB，DFN 白噪声 ≥17 dB）；
   设置页在 `?screen=settings&section=audio&demo=1` 下只剩 veRTC 设备/降噪方式/高通，
   无残留的浏览器选项；自听/校准与发送共用同一设备（`ts://mic-monitor`）。
-- `npm run app:build` 成功（release 1m08s；NSIS 包 37.02 MiB）。
+- `npm run app:build` 成功（release 8m35s；NSIS 包 49.32 MiB——内嵌 DFN 模型与
+  tract 推理使安装包比仅 RNNoise 时增加约 12 MiB）。
   打包后的 `rayspeak.exe --audio-status` 返回
   `{"compiled":true,"dllLoaded":true,"appId":true,"error":null}`
   （AppId 来自随包分发的 `volc/appid.txt`）。
