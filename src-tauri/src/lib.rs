@@ -1388,6 +1388,97 @@ fn get_app_info(app: AppHandle) -> Result<AppInfoDto, String> {
     })
 }
 
+/// Piik 房间在独立 WebView 窗口里打开：页面自带信令、P2P/SFU 与采集，原生采集
+/// 经注入脚本接回 RaySpeak（仅精确 origin + 采集命令）。
+#[tauri::command]
+async fn open_share_room(app: AppHandle, url: String) -> Result<(), String> {
+    let target = share::validate_room_url(&url)?;
+    let origin = share::room_origin(&target);
+    let label = share::room_window_label(&origin);
+    let script = share::room_bridge_script(&origin);
+    // A capability failure only disables native capture; the room still opens.
+    let _ = share::grant_room_bridge(&app, &origin, &label);
+
+    static ROOM_LABEL: Mutex<Option<String>> = Mutex::new(None);
+    let mut current = ROOM_LABEL.lock().unwrap();
+    if let Some(previous) = current.as_deref() {
+        if previous != label {
+            if let Some(window) = app.get_webview_window(previous) {
+                let _ = window.close();
+            }
+        }
+    }
+    if let Some(window) = app.get_webview_window(&label) {
+        window
+            .navigate(target)
+            .map_err(|error| error.to_string())?;
+        let _ = window.unminimize();
+        let _ = window.show();
+        let _ = window.set_focus();
+        *current = Some(label);
+        return Ok(());
+    }
+
+    // Phase-1 windows used a fixed label; retire it once the scoped one exists.
+    if let Some(legacy) = app.get_webview_window("piik-share") {
+        let _ = legacy.close();
+    }
+    let window = tauri::WebviewWindowBuilder::new(&app, &label, tauri::WebviewUrl::External(target))
+        .title("RaySpeak · 屏幕共享房间")
+        .inner_size(1280.0, 840.0)
+        .min_inner_size(880.0, 600.0)
+        .initialization_script(script)
+        .build()
+        .map_err(|error| error.to_string())?;
+    if let Some(state) = app.try_state::<Arc<share::ShareManager>>() {
+        let managed = state.inner().clone();
+        window.on_window_event(move |event| {
+            if matches!(event, tauri::WindowEvent::Destroyed) {
+                managed.stop_bridge_sessions();
+            }
+        });
+    }
+    *current = Some(label);
+    Ok(())
+}
+
+/// 浏览器兜底：原生采集桥不可用时，仍可在系统浏览器里主持共享。
+#[tauri::command]
+fn open_share_room_external(url: String) -> Result<(), String> {
+    let target = share::validate_room_url(&url)?;
+    #[cfg(target_os = "windows")]
+    {
+        use windows::core::{w, PCWSTR};
+        use windows::Win32::UI::Shell::ShellExecuteW;
+        use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+        let wide: Vec<u16> = target
+            .as_str()
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        let result = unsafe {
+            ShellExecuteW(
+                None,
+                w!("open"),
+                PCWSTR(wide.as_ptr()),
+                None,
+                None,
+                SW_SHOWNORMAL,
+            )
+        };
+        // ShellExecute 返回 > 32 才算成功。
+        if result.0 as usize <= 32 {
+            return Err("无法打开系统浏览器".into());
+        }
+        Ok(())
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = target;
+        Err("当前平台不支持外部浏览器".into())
+    }
+}
+
 #[tauri::command]
 fn open_data_dir(app: AppHandle) -> Result<(), String> {
     let dir = app
@@ -1928,6 +2019,7 @@ pub fn run() {
         .plugin(tauri_plugin_deep_link::init())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_notification::init())
+        .plugin(share::bridge::init())
         .setup(|app| {
             #[cfg(desktop)]
             {
@@ -1982,6 +2074,8 @@ pub fn run() {
             get_stats,
             get_server_info,
             get_app_info,
+            open_share_room,
+            open_share_room_external,
             open_data_dir,
             list_files,
             upload_file,

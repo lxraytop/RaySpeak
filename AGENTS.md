@@ -18,7 +18,8 @@ RaySpeak 是一个 Windows 桌面 TeamSpeak 3 第三方客户端：
 头像与联系人目录本地持久化、**可切换的音频配置档**、**火山 veRTC 内部采集 + 本地
 RNNoise 降噪（麦克风只由 Rust 独占，降噪/门控/编码/发包统一在 Rust）**、
 麦克风诊断（`--mic-diag` / `--mic-scan` / `--audio-status` / `--ans-probe`）、
-**屏幕共享独立页面（EasyTier 组网 + 原生 WGC 采集 + WebRTC，不经 TeamSpeak 服务器）**。
+**屏幕共享独立页面（Piik 房间优先，保留 EasyTier 组网备用 + 原生 WGC 采集 + WebRTC，
+不经 TeamSpeak 服务器）**。
 
 「共享」与「文件」的房间入口当前**暂时隐藏**（命令、弹窗与设置项都还在），
 恢复时只需在 `App.tsx` 的 `room-actions` 里放回按钮。
@@ -325,20 +326,49 @@ TeamSpeak 服务器
     WGC 对被最小化窗口不产帧：`IsIconic` 必须继续上报（前端据此显示「已最小化」
     警告），不要用「最后收到帧的时间」猜停帧原因。
 
+33. **屏幕共享默认走 Piik 房间，EasyTier 是备用**：设置里填写 `shareService.piikUrl`
+    后，共享页只做房间入口，媒体与信令由独立窗口里的 Piik 页面负责，采集由
+    RaySpeak 原生提供。
+    - `open_share_room` 只接受 `share::validate_room_url` 的 http(s) URL
+      （必须有 host、不能带账号密码）；窗口 label 按 origin 派生
+      （`piik-share-<hash>`），同 origin 重复调用只导航 + 聚焦，换站点时开新
+      label 并关闭旧窗口，不要回到固定 label（destroy 是异步的，重建会撞名）。
+    - **远程页面只能通过 `rayshare` 插件拿采集命令**（`src-tauri/src/share/bridge.rs`，
+      由 `build.rs` 的 InlinedPlugin 生成 `rayshare:default`）。运行时 capability
+      必须同时限定精确 origin、`piik-share-*` 窗口与 `rayshare:default`，
+      绝不启用 app ACL manifest、也不要把应用命令面暴露给远程页面。
+    - 注入脚本（`share/piik_bridge.js`）用 `__RAYS_ORIGIN_JSON__` 绑定站点，
+      origin 不匹配或拿不到 `__TAURI_INTERNALS__` 时直接退出；它替换
+      `getDisplayMedia`，视频帧走 `capture_frame`（8 字节头 + JPEG），
+      系统声音走 `audio_read`（平面 f32），因此 WebView2 也能主持共享。
+    - 页面里的 `share_capture_*` / `share_audio_*` 调用必须写成
+      `plugin:rayshare|...`，改命令名时同步改 `build.rs` 的 commands 列表。
+    - 房间 URL、窗口标题里绝不能出现 TS 服务器地址/凭证；4 位房间号只拼
+      `{base}/r/{code}`，粘贴的完整链接必须与配置站点同源。
+    - 房间窗口销毁时 `stop_bridge_sessions` 只回收桥接自己启动的采集/音频会话
+      （`bridge_capture` / `bridge_audio` 标记），别改成无条件停止；否则会误杀
+      其它来源的共享会话。
+    - 原生采集失败时不要静默回退到浏览器（WebView2 没有系统采集），页面里会
+      明确报错；共享页保留「在浏览器中主持共享」作为人工兜底。
+    - RaySpeak 共享服务是 Piik 的独立定制分支（品牌、中文文案、`deploy/rayspeak`、
+      隐藏上游 App/文档外链、`/client` 回落到主持页）。这些改动留在 fork 仓库，
+      不要搬进 RaySpeak 前端；协议与目录结构保持上游兼容，方便继续合并修复。
+
 ## 当前状态与已知缺口
 
 已实测：空密码登录、频道顺序、消息收发（频道/私聊）、左右气泡、ray 深链（含 OS 唤起）、
 头像下载与上传/删除、服务器卡片、组图标、右键菜单、exe 图标。
 
-屏幕共享已实现：独立页面、EasyTier 公共节点组网（20 个候选，支持 tcp/udp/ws/wss）、
-原生 WGC 采集、WebRTC 收发、同频道自动发现、可选 PIN、手动虚拟 IP 兜底、画质设置、
-全屏观看、最小化窗口警告与**可选系统声音（进程回环，排除 RaySpeak 自身）**。
-**尚未完成双机 + 真实服务器的人工验收**，也不支持多人中转树。
+屏幕共享有两条路径：**Piik 房间（推荐，设置里填站点后启用，独立窗口 + P2P/SFU）**
+与**旧版 EasyTier 组网（备用）**。EasyTier 路径包含独立页面、20 个候选公共节点
+（tcp/udp/ws/wss）、原生 WGC 采集、WebRTC 收发、同频道自动发现、可选 PIN、
+画质设置、全屏观看、最小化窗口警告与**可选系统声音（进程回环，排除 RaySpeak 自身）**。
+**两条路径都尚未完成双机 + 真实服务器的人工验收**。
 
 已知限制/可继续做的工作见 [docs/ROADMAP.md](docs/ROADMAP.md)。
 其中重要的有：离线联系人头像不持久化、历史消息头像不会动态补全、
 无消息历史（TS 协议限制）、无好友系统、大服务器 `clientinfo` 预取需要限流、
-vendor 补丁需要随 crate 升级维护、屏幕共享无中继树。
+vendor 补丁需要随 crate 升级维护、旧版 EasyTier 无中继树、Piik 路径尚未移植其原生采集。
 
 ## 提交前检查
 

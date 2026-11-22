@@ -74,7 +74,24 @@ fn msvc_lib_dirs() -> Vec<PathBuf> {
 }
 
 fn main() {
-    tauri_build::build();
+    // 远程共享房间只能拿到 rayshare 插件的采集命令；应用自身的命令面对
+    // 远程 origin 仍然关闭（未启用 app ACL manifest）。
+    let attributes = tauri_build::Attributes::new().plugin(
+        "rayshare",
+        tauri_build::InlinedPlugin::new()
+            .commands(&[
+                "capture_sources",
+                "capture_start",
+                "capture_frame",
+                "capture_stats",
+                "capture_stop",
+                "audio_start",
+                "audio_read",
+                "audio_stop",
+            ])
+            .default_permission(tauri_build::DefaultPermissionRule::AllowAllCommands),
+    );
+    tauri_build::try_build(attributes).expect("failed to run tauri-build");
 
     println!("cargo:rerun-if-changed=shim/volc_audio.cc");
     println!("cargo:rerun-if-changed=build.rs");

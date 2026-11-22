@@ -2126,6 +2126,23 @@ export function SettingsPage({
               </SetCard>
 
               <SetCard
+                title="屏幕共享服务"
+                desc="填写你自建的 RaySpeak 共享服务（Piik 定制版）地址；房间独立打开，RaySpeak 提供原生采集，媒体 P2P 优先、必要时经 SFU 转发"
+              >
+                <SettingRow
+                  title="共享服务站点"
+                  desc="例如 https://share.example.com。留空则使用旧版 EasyTier 组网"
+                >
+                  <TextInput
+                    value={settings.shareService.piikUrl}
+                    maxLength={200}
+                    placeholder="https://share.example.com"
+                    onChange={(piikUrl) => onChange({ shareService: { piikUrl } })}
+                  />
+                </SettingRow>
+              </SetCard>
+
+              <SetCard
                 title="屏幕共享网络"
                 desc="只影响本机；修改后需停止并重新开启共享网络"
               >

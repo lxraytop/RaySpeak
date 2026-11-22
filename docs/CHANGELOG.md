@@ -2,6 +2,30 @@
 
 记录 RaySpeak 的功能演进与协议层修正。`0.3.0` 之前的批次按分支归档；当前版本 `0.3.0`。
 
+## 未发布 · 分支 `feat/screen-share-piik` · 屏幕共享改为 Piik 房间优先
+
+按用户要求「完全参考 Piik 重做屏幕共享」，采用「先内嵌、后逐步移植」：
+
+- 新增设置项「屏幕共享服务 → Piik 站点」（`settings.shareService.piikUrl`），
+  默认空；填写后共享页变成房间入口，未填写时回落到旧版 EasyTier 组网。
+- 共享页：4 位房间号拼成 `{base}/r/{code}`，完整邀请链接必须与配置站点同源；
+  协议配置（P2P/SFU）与服务器地址不会进入房间 URL 或窗口标题。
+- 旧版 EasyTier 面板折叠为「旧版 EasyTier 组网（备用）」，只在未配置站点时默认展开。
+- 新增 `open_share_room` 命令与 `share::validate_room_url`：只接受 http(s) 且带 host、
+  拒绝内嵌账号密码与 `file:` / `tauri:` / `javascript:` 等 scheme；窗口 label 按 origin
+  派生（`piik-share-<hash>`），同 origin 只导航并聚焦，换站点时新建并关闭旧窗口。
+- 新增 `rayshare` 插件与 `piik_bridge.js`：注入 Piik 房间窗口，把 `getDisplayMedia`
+  替换为 RaySpeak 原生 WGC 帧与 WASAPI 系统声音，主持共享不必再开浏览器。
+  运行时 capability 只授予精确 origin、`piik-share-*` 窗口和 `rayshare:default`，
+  应用命令面对远程页面保持关闭；注入脚本先校验 origin，不匹配就不生效。
+- 房间窗口销毁时回收桥接的采集/音频会话（`stop_bridge_sessions`），避免后台空转；
+  已用真实窗口验证「采集 → 关闭窗口 → 重开 → 再次采集」无残留会话。
+- Piik 服务端与 Web 客户端改为 RaySpeak 定制分支：品牌/中文文案/部署脚本
+  （`deploy/rayspeak`）、隐藏上游 App 下载与文档/GitHub 外链、`/client` 回落到主持页；
+  协议与目录结构保持上游兼容，便于继续合并修复。
+- 单测新增 `room_url_must_be_http_without_credentials`、房间 label 派生用例；
+  `cargo test --lib` 44 项通过。
+
 ## 未发布 · 分支 `feat/audio-rewrite` · 音频子系统重构（火山 veRTC + 统一管线）
 
 按 `TASK-audio-rewrite.md` 推翻原有三套采集，改为「一个 Rust 采集服务 + 前端只播放」。

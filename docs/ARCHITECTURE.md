@@ -259,12 +259,19 @@ VolcCapture ─► ProcessorChain(高通) ─► VoiceGate ─► Encoder ─►
 joinRoom（会消耗 RTC 时长），降噪改由本地 RNNoise 完成。保留第二条采集链路只会带来
 设备管理与时钟漂移问题。现在只有一条采集链路，语义唯一。
 
-### 屏幕共享（独立页面）
+### 屏幕共享（Piik 房间 / 旧版 EasyTier）
 
-屏幕共享完全绕开 TS3：`src/screenShare.ts` 是一个单例服务，页面
-`components/ScreenSharePage.tsx` 只负责展示；切到语音页时服务与
-`RTCPeerConnection`/采集都继续存在，所以共享不会因为换页而中断，也不碰
-`useVoice` 的麦克风与 AudioContext。
+屏幕共享有两条路径，都与语音互不影响：
+
+- **Piik 房间（默认）**：设置 `shareService.piikUrl` 后，共享页只做入口；
+  `open_share_room` 在独立窗口（label 按 origin 派生）里打开外部 Piik 页面，
+  由它负责信令与 P2P/SFU 混合路由。RaySpeak 注入 `piik_bridge.js`，用
+  `rayshare` 插件的采集命令把 WGC 帧与系统声音交给页面的 `getDisplayMedia`；
+  运行时 capability 只覆盖精确 origin、该窗口与 `rayshare:default`。
+- **旧版 EasyTier（备用）**：未配置 Piik 时启用，完全绕开 TS3。
+  `src/screenShare.ts` 是一个单例服务，页面 `components/ScreenSharePage.tsx`
+  只负责展示；切到语音页时服务与 `RTCPeerConnection`/采集都继续存在，
+  所以共享不会因为换页而中断，也不碰 `useVoice` 的麦克风与 AudioContext。
 
 ```
 ScreenSharePage ──► screenShare.ts ──► protocol.ts ──► src-tauri/src/share/
@@ -276,6 +283,7 @@ ScreenSharePage ──► screenShare.ts ──► protocol.ts ──► src-tau
                         └─ canvas.captureStream(0) ──► WebRTC ──► EasyTier TUN
 ```
 
+- Piik 房间的 URL 只接受 http(s) 且必须带 host；重复打开复用同一窗口。
 - 房间 = `sha256(SERVER_ADDR + channel_id)`，只在 Rust 计算；PIN 参与 EasyTier
   secret，不同 PIN 进入不同网络。
 - 信令 mesh 走虚拟 IP 的 TCP 47654；媒体走 WebRTC，由 EasyTier 的 P2P 或公共

@@ -92,6 +92,11 @@ export function newProfileId() {
 
 export type ShareTransport = 'auto' | 'p2p' | 'relay'
 
+/** 自建 Piik Server 地址；共享/观看都在独立窗口里由 Piik 页面处理。 */
+export interface ShareServiceSettings {
+  piikUrl: string
+}
+
 export interface ShareNetworkSettings {
   /** 连接方式：自动（直连优先 + 中继兜底）、仅 P2P 或仅中继 */
   transport: ShareTransport
@@ -181,6 +186,7 @@ export interface Settings {
   fileTransfer: boolean
   autoReconnect: boolean
   timeout: number
+  shareService: ShareServiceSettings
   shareNetwork: ShareNetworkSettings
   demoEvents: boolean
 }
@@ -303,6 +309,9 @@ export const defaultSettings: Settings = {
   fileTransfer: true,
   autoReconnect: true,
   timeout: 20,
+  shareService: {
+    piikUrl: '',
+  },
   shareNetwork: {
     transport: 'auto',
     degradation: 'framerate',
@@ -401,6 +410,13 @@ export function ensureProfiles(settings: Settings): Settings {
 }
 
 const SHARE_MTU_OPTIONS = [0, 1200, 1300, 1360, 1400]
+const SERVICE_URL = /^https?:\/\/[^\s/]+(\/[^\s]*)?$/i
+
+export function normalizeShareService(value: unknown): ShareServiceSettings {
+  const raw = (value ?? {}) as Partial<ShareServiceSettings>
+  const url = typeof raw.piikUrl === 'string' ? raw.piikUrl.trim().replace(/\/+$/, '') : ''
+  return { piikUrl: SERVICE_URL.test(url) ? url.slice(0, 200) : '' }
+}
 const CUSTOM_NODE = /^(tcp|udp|ws|wss):\/\/[^\s/]{3,120}$/i
 
 export function normalizeShareNetwork(value: unknown): ShareNetworkSettings {
@@ -467,6 +483,7 @@ export function loadSettings(): Settings {
       audioProfiles: Array.isArray(parsed.audioProfiles) ? parsed.audioProfiles : [],
       activeProfileId:
         typeof parsed.activeProfileId === 'string' ? parsed.activeProfileId : '',
+      shareService: normalizeShareService(parsed.shareService),
       shareNetwork: normalizeShareNetwork(parsed.shareNetwork),
     }
     return ensureProfiles(result)

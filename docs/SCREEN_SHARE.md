@@ -1,6 +1,40 @@
-# 屏幕共享（EasyTier + WebRTC）
+# 屏幕共享（Piik 房间 + 旧版 EasyTier 组网）
 
-屏幕共享是一个**独立页面**（左侧导航「共享」），媒体与信令都不经过 TeamSpeak
+屏幕共享有两条路径，语音始终走 TeamSpeak UDP，互不影响：
+
+1. **Piik 房间（推荐）**：在「设置 → 网络与高级 → 屏幕共享服务」填写自建的 Piik
+   站点地址后，共享页变成房间入口。「打开共享房间」会在独立的 WebView 窗口里打开
+   Piik，由 Piik 负责信令与 P2P/SFU 混合路由：能直连就直连，打不开时自动经自建
+   SFU 中继。屏幕与系统声音由 RaySpeak 原生采集（WGC + WASAPI），通过一个只允许
+   采集命令的 `rayshare` 插件桥接进页面。好友拿到 4 位房间号或邀请链接后，在共享页
+   粘贴就能在同一个窗口里观看。
+2. **旧版 EasyTier 组网（备用）**：未配置 Piik 站点时，共享页提供原来的
+   EasyTier 虚拟网 + 本地信令 + WebRTC。同频道的 RaySpeak 客户端按频道派生虚拟网，
+   画面经 EasyTier 直连或公共节点中继。下面是这条路径的完整说明。
+
+## 0. Piik 房间路径
+
+| 环节 | 做法 | 原因 |
+| --- | --- | --- |
+| 打开房间 | `open_share_room` 用 `WebviewWindowBuilder` 创建独立窗口（label 按 origin 派生 `piik-share-<hash>`） | Piik 页面设置 `X-Frame-Options: DENY`，不能塞进 iframe；独立窗口也方便全屏观看 |
+| 地址校验 | `share::validate_room_url` 只接受 http(s) 且有 host 的 URL，拒绝内嵌账号密码与 `file:` / `tauri:` / `javascript:` | 任意 scheme 交给 WebView 都是风险 |
+| 房间号 | 4 位数字拼成 `{base}/r/{code}`；粘贴完整链接时必须与配置站点同源 | 避免被导向非配置站点 |
+| 采集桥 | 注入 `piik_bridge.js` 覆盖 `getDisplayMedia`：视频帧来自 `capture_frame`（8 字节头 + JPEG），声音来自 `audio_read`（平面 f32）；选择器是 RaySpeak 自己的浮层 | WebView2 没有系统采集能力，原生 WGC 才能主持共享 |
+| 权限边界 | 只为精确 origin + `piik-share-*` 窗口添加 `rayshare:default` 运行时 capability；应用命令面不开远程 ACL，页面也拿不到其它能力 | 远程页面只能采集，不能读文件、不能发消息、不能调协议 |
+| 重复打开 | 同 origin 只 `navigate` + 显示 + 聚焦；换站点时新建 label 并关闭旧窗口（destroy 是异步的） | 保留房间会话，又避免重建 label 冲突 |
+| 定制服务端 | RaySpeak 共享服务是 Piik 的定制分支：品牌/中文文案/部署脚本（`deploy/rayspeak`）已改为 RaySpeak，隐藏上游 App 下载与文档/GitHub 入口，`/client` 回落到主持页；协议与目录结构保持上游兼容 | 上游二进制仍可用于兜底；定制只改品牌与部署，不改媒体协议 |
+| 保密 | 房间 URL、窗口标题里不出现 TS 服务器地址或凭证 | 沿用硬约束 1 / 2 |
+
+Piik 的媒体路由（ADR-0001 / ADR-0005）：P2P 优先，失败或观众过多时经 SFU 转发，
+对观众透明。RaySpeak 只提供采集帧与系统声音，不参与房间网络传输。
+
+采集桥的命令在 `src-tauri/src/share/bridge.rs`（插件 `rayshare`），注入脚本在
+`src-tauri/src/share/piik_bridge.js`；`build.rs` 必须保留 InlinedPlugin 的 commands
+列表，否则远程页面调用会 403。注入脚本先校验 `location.origin`，不匹配就完全不生效。
+
+## 旧版：EasyTier 虚拟网 + WebRTC
+
+未配置 Piik 站点时，共享页是一个**独立页面**（左侧导航「共享」），媒体与信令都不经过 TeamSpeak
 服务器：客户端按当前 TS 频道在本地派生一个 EasyTier 虚拟局域网，同频道的
 RaySpeak 客户端加入同一虚拟网，用虚拟网地址交换 WebRTC 信令，画面由 WebRTC
 经 EasyTier 的 P2P 直连或公共节点中继传输。语音继续走原来的 TS3 UDP 通道，
@@ -280,6 +314,19 @@ helper 停止前会先终止日志转发任务，避免这次收尾的 `exit` �
 
 ## 8. 已知限制
 
+Piik 房间路径：
+
+- 需要自行部署 RaySpeak 共享服务（Piik 定制分支）并填写站点地址；未配置时只能走
+  旧版 EasyTier。服务端上线步骤见 `deploy/rayspeak` 的 env / systemd / Caddy 示例。
+- 房间页面是定制过的 Piik 前端，功能（多人观看上限、SFU、房间密码等）以所部署的
+  服务端版本为准；RaySpeak 只做品牌与原生采集桥，不改媒体协议。
+- 上游的 App 下载、GitHub/文档外链与 `/client` 原生 App 启动页在定制版中已隐藏；
+  需要排障时请用房间内的诊断按钮，而不是上游文档链接。
+- 4 位房间号与邀请链接的解析仅做同源校验，实际权限由 Piik 的 grant/房间策略决定。
+- 原生采集桥只在 RaySpeak 桌面版生效；纯浏览器打开同一站点时仍用浏览器自己的选屏器。
+
+旧版 EasyTier 路径：
+
 - 只有 Windows（WGC + Wintun）。
 - 系统声音依赖 Windows 10 2004+ 与支持进程回环的音频驱动；旧系统或独占模式下
   会退化为无声画面（不会中断共享）。
@@ -294,11 +341,17 @@ helper 停止前会先终止日志转发任务，避免这次收尾的 `exit` �
 
 ```bash
 npm run typecheck
-cargo test --lib          # 含房间派生、STUN 报文、helper 协议、日志脱敏、缩放计算
+cargo test --lib          # 含房间派生、房间 URL 校验、STUN 报文、helper 协议、日志脱敏、缩放计算
 npm run app:build         # 确认安装包内含 resources/easytier/*
 ```
 
-两台机器（同一 TS 服务器、同一频道）：
+Piik 房间（两台机器，各自填同一个站点地址）：
+
+1. A 打开「共享 → 打开共享房间」，选择屏幕并开始共享，拿到 4 位房间号。
+2. B 在共享页输入房间号（或粘贴邀请链接）→ 「观看」，应打开同样的独立窗口并看到画面。
+3. 关掉 RaySpeak 主窗口再重开，房间窗口仍可单独关闭/重开；关闭后再次点击应复用窗口。
+
+旧版 EasyTier（两台机器，同一 TS 服务器、同一频道）：
 
 1. 双方进入「共享」页 → 先点一次「测速」，确认有可达节点（列表会显示毫秒数）。
 2. A 开启共享网络 → 允许 UAC；页面显示主节点的延迟。
@@ -313,7 +366,8 @@ npm run app:build         # 确认安装包内含 resources/easytier/*
 
 | 位置 | 职责 |
 | --- | --- |
-| `src-tauri/src/share/mod.rs` | 房间派生、状态、命令 |
+| `src-tauri/src/lib.rs` (`open_share_room`) | Piik 房间窗口（地址校验、复用、聚焦） |
+| `src-tauri/src/share/mod.rs` | 房间派生、状态、命令（含 `validate_room_url`） |
 | `src-tauri/src/share/easytier.rs` | UAC helper、easytier-core 生命周期 |
 | `src-tauri/src/share/nodes.rs` | 公共节点池、并发测速、节点排序 |
 | `src-tauri/src/share/signal.rs` | 发现、信令 mesh |
@@ -323,4 +377,5 @@ npm run app:build         # 确认安装包内含 resources/easytier/*
 | `src-tauri/src/share/capture_math.rs` | 缩放/参数校验（单测） |
 | `src-tauri/src/share/capture_stub.rs` | 测试构建的采集替身 |
 | `src/screenShare.ts` | 前端 WebRTC/采集/信令服务（单例） |
-| `src/components/ScreenSharePage.tsx` | 独立页面 |
+| `src/components/ScreenSharePage.tsx` | 共享页：Piik 房间入口 + 旧版 EasyTier 面板 |
+| `src/components/SettingsPage.tsx` | 「屏幕共享服务」与「屏幕共享网络」设置卡 |

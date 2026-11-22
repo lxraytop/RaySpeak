@@ -13,12 +13,13 @@ pub mod capture;
 #[path = "capture_stub.rs"]
 pub mod capture;
 pub mod audio;
+pub mod bridge;
 pub mod easytier;
 pub mod nodes;
 pub mod signal;
 pub mod stun;
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use serde::Serialize;
@@ -81,6 +82,9 @@ pub struct ShareManager {
     /// 递增用于取消进行中的启动流程：停止网络时旧启动必须自行回滚。
     generation: AtomicU64,
     capture_generation: AtomicU64,
+    /// 采集会话是否由房间窗口的桥接插件启动（窗口销毁时只回收这类会话）。
+    bridge_capture: AtomicBool,
+    bridge_audio: AtomicBool,
 }
 
 impl ShareManager {
@@ -97,6 +101,8 @@ impl ShareManager {
             capture_guard: AsyncMutex::new(()),
             generation: AtomicU64::new(0),
             capture_generation: AtomicU64::new(0),
+            bridge_capture: AtomicBool::new(false),
+            bridge_audio: AtomicBool::new(false),
         }
     }
 
@@ -109,6 +115,148 @@ impl ShareManager {
                 error,
             },
         );
+    }
+
+    pub async fn start_capture(
+        &self,
+        source_id: &str,
+        resolution: u32,
+        frame_rate: u32,
+    ) -> Result<capture::CaptureInfo, String> {
+        self.start_capture_owned(source_id, resolution, frame_rate, false)
+            .await
+    }
+
+    pub async fn start_capture_bridge(
+        &self,
+        source_id: &str,
+        resolution: u32,
+        frame_rate: u32,
+    ) -> Result<capture::CaptureInfo, String> {
+        self.start_capture_owned(source_id, resolution, frame_rate, true)
+            .await
+    }
+
+    async fn start_capture_owned(
+        &self,
+        source_id: &str,
+        resolution: u32,
+        frame_rate: u32,
+        bridge: bool,
+    ) -> Result<capture::CaptureInfo, String> {
+        let _start = self.capture_guard.lock().await;
+        if self.capture.lock().unwrap().is_some() {
+            return Err("已有进行中的屏幕采集".into());
+        }
+        let generation = self.capture_generation.fetch_add(1, Ordering::SeqCst) + 1;
+        let session = capture::CaptureSession::start(
+            Some(self.app.clone()),
+            source_id,
+            resolution,
+            frame_rate,
+        )
+        .await?;
+        if self.capture_generation.load(Ordering::SeqCst) != generation {
+            session.stop().await;
+            return Err("屏幕采集启动已取消".into());
+        }
+        let info = session.info();
+        *self.capture.lock().unwrap() = Some(Arc::new(session));
+        self.bridge_capture.store(bridge, Ordering::SeqCst);
+        Ok(info)
+    }
+
+    pub async fn capture_frame(&self, id: &str) -> Result<tauri::ipc::Response, String> {
+        let session = {
+            let guard = self.capture.lock().unwrap();
+            match guard.as_ref() {
+                Some(session) if session.id() == id => session.clone(),
+                _ => return Err("屏幕采集已停止".into()),
+            }
+        };
+        let bytes = session.take_frame().await?;
+        Ok(tauri::ipc::Response::new(bytes))
+    }
+
+    pub fn capture_stats(&self, id: &str) -> Option<capture::CaptureStats> {
+        let session = self.capture.lock().unwrap().clone()?;
+        (session.id() == id).then(|| session.stats())
+    }
+
+    pub async fn stop_capture(&self, id: &str) -> Result<(), String> {
+        self.capture_generation.fetch_add(1, Ordering::SeqCst);
+        let session = {
+            let mut guard = self.capture.lock().unwrap();
+            match guard.as_ref() {
+                Some(session) if session.id() == id => guard.take(),
+                _ => None,
+            }
+        };
+        if session.is_some() {
+            self.bridge_capture.store(false, Ordering::SeqCst);
+        }
+        if let Some(session) = session {
+            session.stop().await;
+        }
+        Ok(())
+    }
+
+    pub async fn start_audio(&self) -> Result<audio::AudioInfo, String> {
+        self.start_audio_owned(false).await
+    }
+
+    pub async fn start_audio_bridge(&self) -> Result<audio::AudioInfo, String> {
+        self.start_audio_owned(true).await
+    }
+
+    async fn start_audio_owned(&self, bridge: bool) -> Result<audio::AudioInfo, String> {
+        if self.audio.lock().unwrap().is_some() {
+            return Err("系统音频已在采集".into());
+        }
+        let session = audio::AudioSession::start().await?;
+        let info = session.info();
+        if self.audio.lock().unwrap().is_some() {
+            session.stop().await;
+            return Err("系统音频已在采集".into());
+        }
+        *self.audio.lock().unwrap() = Some(Arc::new(session));
+        self.bridge_audio.store(bridge, Ordering::SeqCst);
+        Ok(info)
+    }
+
+    pub fn read_audio(&self, max_frames: u32) -> Result<tauri::ipc::Response, String> {
+        let session = self
+            .audio
+            .lock()
+            .unwrap()
+            .clone()
+            .ok_or_else(|| "系统音频未启动".to_string())?;
+        let frames = (max_frames as usize).clamp(1, 9_600);
+        Ok(tauri::ipc::Response::new(session.read(frames)))
+    }
+
+    pub async fn stop_audio(&self) -> Result<(), String> {
+        let session = self.audio.lock().unwrap().take();
+        self.bridge_audio.store(false, Ordering::SeqCst);
+        if let Some(session) = session {
+            session.stop().await;
+        }
+        Ok(())
+    }
+
+    /// Reclaims only sessions started by the room bridge; a separate EasyTier
+    /// share in the main window keeps running when the room window closes.
+    pub fn stop_bridge_sessions(&self) {
+        if self.bridge_capture.swap(false, Ordering::SeqCst) {
+            if let Some(session) = self.capture.lock().unwrap().take() {
+                tauri::async_runtime::spawn(async move { session.stop().await; });
+            }
+        }
+        if self.bridge_audio.swap(false, Ordering::SeqCst) {
+            if let Some(session) = self.audio.lock().unwrap().take() {
+                tauri::async_runtime::spawn(async move { session.stop().await; });
+            }
+        }
     }
 }
 
@@ -169,6 +317,69 @@ fn sanitize_nickname(value: &str) -> String {
         "RaySpeak".to_string()
     } else {
         trimmed.to_string()
+    }
+}
+
+/// Piik 房间地址：只允许普通 http(s)，拒绝内嵌凭据，避免把任意 scheme
+/// （file://、tauri://）交给 WebView。
+pub fn validate_room_url(raw: &str) -> Result<tauri::Url, String> {
+    let url = tauri::Url::parse(raw.trim()).map_err(|_| "共享房间地址无效".to_string())?;
+    if !matches!(url.scheme(), "http" | "https") || url.host_str().is_none() {
+        return Err("共享房间地址必须是 http(s) 链接".into());
+    }
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err("共享房间地址不能包含账号密码".into());
+    }
+    Ok(url)
+}
+
+/// Exact browser origin (`scheme://host[:port]`) of a validated room URL.
+pub fn room_origin(url: &tauri::Url) -> String {
+    url.origin().ascii_serialization()
+}
+
+/// Window labels are origin-scoped so changing the configured Piik site does
+/// not try to recreate a label that Tauri is still tearing down.
+pub fn room_window_label(origin: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(origin.as_bytes());
+    let digest = hasher.finalize();
+    format!("piik-share-{}", hex(&digest[..4]))
+}
+
+/// Native capture bridge script, bound to the configured room origin.
+pub fn room_bridge_script(origin: &str) -> String {
+    let origin_json = serde_json::to_string(origin).unwrap_or_else(|_| "\"\"".to_string());
+    include_str!("piik_bridge.js").replace("__RAYS_ORIGIN_JSON__", &origin_json)
+}
+
+/// Grants the room window access to capture commands only, and only from this
+/// origin. App commands stay ACL-gated for remote pages, so nothing else leaks.
+pub fn grant_room_bridge(
+    app: &tauri::AppHandle,
+    origin: &str,
+    window_label: &str,
+) -> Result<(), String> {
+    use tauri::ipc::CapabilityBuilder;
+
+    let mut hasher = Sha256::new();
+    hasher.update(origin.as_bytes());
+    let digest = hasher.finalize();
+    let identifier = format!("rayspeak-share-bridge-{}", hex(&digest[..6]));
+    let capability = CapabilityBuilder::new(identifier)
+        .remote(format!("{origin}/*"))
+        .local(false)
+        .window(window_label.to_string())
+        .permission("rayshare:default");
+    let result = app.add_capability(capability);
+    #[cfg(debug_assertions)]
+    if let Err(error) = &result {
+        eprintln!("share bridge capability failed: {error}");
+    }
+    match result {
+        Ok(()) => Ok(()),
+        Err(error) if error.to_string().contains("already exists") => Ok(()),
+        Err(error) => Err(error.to_string()),
     }
 }
 
@@ -435,21 +646,10 @@ pub async fn share_capture_start(
     resolution: u32,
     frame_rate: u32,
 ) -> Result<capture::CaptureInfo, String> {
-    let _start = state.capture_guard.lock().await;
-    if state.capture.lock().unwrap().is_some() {
-        return Err("已有进行中的屏幕采集".into());
-    }
-    let generation = state.capture_generation.fetch_add(1, Ordering::SeqCst) + 1;
-    let app = state.app.clone();
-    let session =
-        capture::CaptureSession::start(Some(app), &source_id, resolution, frame_rate).await?;
-    if state.capture_generation.load(Ordering::SeqCst) != generation {
-        session.stop().await;
-        return Err("屏幕采集启动已取消".into());
-    }
-    let info = session.info();
-    *state.capture.lock().unwrap() = Some(Arc::new(session));
-    Ok(info)
+    state
+        .inner()
+        .start_capture(&source_id, resolution, frame_rate)
+        .await
 }
 
 #[tauri::command]
@@ -457,15 +657,7 @@ pub async fn share_capture_frame(
     state: State<'_, Arc<ShareManager>>,
     id: String,
 ) -> Result<tauri::ipc::Response, String> {
-    let session = {
-        let guard = state.capture.lock().unwrap();
-        match guard.as_ref() {
-            Some(session) if session.id() == id => session.clone(),
-            _ => return Err("屏幕采集已停止".into()),
-        }
-    };
-    let bytes = session.take_frame().await?;
-    Ok(tauri::ipc::Response::new(bytes))
+    state.inner().capture_frame(&id).await
 }
 
 #[tauri::command]
@@ -473,25 +665,14 @@ pub fn share_capture_stats(
     state: State<'_, Arc<ShareManager>>,
     id: String,
 ) -> Option<capture::CaptureStats> {
-    let session = state.capture.lock().unwrap().clone()?;
-    (session.id() == id).then(|| session.stats())
+    state.inner().capture_stats(&id)
 }
 
 #[tauri::command]
 pub async fn share_audio_start(
     state: State<'_, Arc<ShareManager>>,
 ) -> Result<audio::AudioInfo, String> {
-    if state.audio.lock().unwrap().is_some() {
-        return Err("系统音频已在采集".into());
-    }
-    let session = audio::AudioSession::start().await?;
-    let info = session.info();
-    if state.audio.lock().unwrap().is_some() {
-        session.stop().await;
-        return Err("系统音频已在采集".into());
-    }
-    *state.audio.lock().unwrap() = Some(Arc::new(session));
-    Ok(info)
+    state.inner().start_audio().await
 }
 
 #[tauri::command]
@@ -499,24 +680,12 @@ pub fn share_audio_read(
     state: State<'_, Arc<ShareManager>>,
     max_frames: u32,
 ) -> Result<tauri::ipc::Response, String> {
-    let session = state
-        .audio
-        .lock()
-        .unwrap()
-        .clone()
-        .ok_or_else(|| "系统音频未启动".to_string())?;
-    // 前端按 ~20ms 拉取；上限 200ms，避免一次分配过大。
-    let frames = (max_frames as usize).clamp(1, 9_600);
-    Ok(tauri::ipc::Response::new(session.read(frames)))
+    state.inner().read_audio(max_frames)
 }
 
 #[tauri::command]
 pub async fn share_audio_stop(state: State<'_, Arc<ShareManager>>) -> Result<(), String> {
-    let session = state.audio.lock().unwrap().take();
-    if let Some(session) = session {
-        session.stop().await;
-    }
-    Ok(())
+    state.inner().stop_audio().await
 }
 
 #[tauri::command]
@@ -524,18 +693,7 @@ pub async fn share_capture_stop(
     state: State<'_, Arc<ShareManager>>,
     id: String,
 ) -> Result<(), String> {
-    state.capture_generation.fetch_add(1, Ordering::SeqCst);
-    let session = {
-        let mut guard = state.capture.lock().unwrap();
-        match guard.as_ref() {
-            Some(session) if session.id() == id => guard.take(),
-            _ => None,
-        }
-    };
-    if let Some(session) = session {
-        session.stop().await;
-    }
-    Ok(())
+    state.inner().stop_capture(&id).await
 }
 
 pub fn setup(app: &tauri::App) {
@@ -560,6 +718,24 @@ mod tests {
     }
 
     #[test]
+    fn room_window_labels_are_origin_scoped_and_stable() {
+        let a = room_window_label("https://share.example.com");
+        let b = room_window_label("https://share.example.com");
+        let c = room_window_label("http://127.0.0.1:8787");
+        assert_eq!(a, b);
+        assert_ne!(a, c);
+        assert_eq!(a.len(), "piik-share-".len() + 8);
+    }
+
+    #[test]
+    fn room_origin_keeps_non_default_ports_and_drops_paths() {
+        let remote = tauri::Url::parse("https://share.example.com:443/r/1234#v=x").unwrap();
+        assert_eq!(room_origin(&remote), "https://share.example.com");
+        let local = tauri::Url::parse("http://127.0.0.1:8787/").unwrap();
+        assert_eq!(room_origin(&local), "http://127.0.0.1:8787");
+    }
+
+    #[test]
     fn pin_changes_the_network_secret() {
         assert_ne!(derive_room(3, "").2, derive_room(3, "1234").2);
         assert_eq!(derive_room(3, "").0, derive_room(3, "1234").0);
@@ -573,6 +749,16 @@ mod tests {
             assert_eq!(&parts[..3], &VIRTUAL_SUBNET);
             assert!(parts[3] >= 2);
         }
+    }
+
+    #[test]
+    fn room_url_must_be_http_without_credentials() {
+        assert!(validate_room_url("https://share.example.com/r/1234").is_ok());
+        assert!(validate_room_url("  http://192.168.1.9:8787  ").is_ok());
+        assert!(validate_room_url("file:///C:/secret").is_err());
+        assert!(validate_room_url("tauri://localhost").is_err());
+        assert!(validate_room_url("https://user:pass@share.example.com").is_err());
+        assert!(validate_room_url("javascript:alert(1)").is_err());
     }
 
     #[test]

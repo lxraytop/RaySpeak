@@ -4,6 +4,7 @@ import {
   ClipboardPaste,
   Copy,
   Eye,
+  ExternalLink,
   Gauge,
   Loader2,
   Lock,
@@ -112,6 +113,7 @@ export function ScreenSharePage({
   const [nodeId, setNodeId] = useState('')
   const [customUri, setCustomUri] = useState('')
   const [testingNode, setTestingNode] = useState('')
+  const [roomCode, setRoomCode] = useState('')
   const [sourceId, setSourceId] = useState('')
   const [quality, setQuality] = useState<ShareQuality>(state.quality)
   const [busy, setBusy] = useState('')
@@ -143,6 +145,7 @@ export function ScreenSharePage({
   const logErrors = state.logs.filter((line) => logLevel(line) === 'error').length
   const logWarnings = state.logs.filter((line) => logLevel(line) === 'warn').length
   const net = settings.shareNetwork
+  const piikBase = settings.shareService.piikUrl
   const customNodes = net.customNodes
   const probeById = useMemo(
     () => new Map(state.nodes.map((node) => [node.id, node])),
@@ -480,6 +483,67 @@ export function ScreenSharePage({
     )
   }
 
+  const openPiik = (target: string) => {
+    if (!isTauri) {
+      onToast('Piik 共享房间需要桌面版 RaySpeak 打开')
+      return
+    }
+    void protocol
+      .openShareRoom(target)
+      .catch((error: unknown) => onToast(error instanceof Error ? error.message : String(error)))
+  }
+
+  const openPiikExternal = (target: string) => {
+    if (!isTauri) {
+      onToast('请在系统浏览器中打开')
+      return
+    }
+    void protocol
+      .openShareRoomExternal(target)
+      .catch((error: unknown) => onToast(error instanceof Error ? error.message : String(error)))
+  }
+
+  const openHostRoom = () => {
+    if (!piikBase) {
+      onToast('请先在「设置 → 网络与高级」填写 Piik 站点地址')
+      return
+    }
+    openPiik(piikBase)
+  }
+
+  const hostInBrowser = () => {
+    if (!piikBase) {
+      onToast('请先在「设置 → 网络与高级」填写 Piik 站点地址')
+      return
+    }
+    openPiikExternal(piikBase)
+  }
+
+  const joinPiikRoom = () => {
+    if (!piikBase) {
+      onToast('请先在「设置 → 网络与高级」填写 Piik 站点地址')
+      return
+    }
+    const raw = roomCode.trim()
+    if (!raw) return
+    if (/^\d{4}$/.test(raw)) {
+      setRoomCode('')
+      openPiik(`${piikBase}/r/${raw}`)
+      return
+    }
+    if (/^https?:\/\//i.test(raw)) {
+      const normalized = raw.replace(/\/+$/, '')
+      if (normalized !== piikBase && !normalized.startsWith(`${piikBase}/`)) {
+        onToast('请使用当前 Piik 站点生成的邀请链接')
+        return
+      }
+      setRoomCode('')
+      openPiik(raw)
+      return
+    }
+    onToast('请输入 4 位房间号或完整邀请链接')
+  }
+
   const copyInvite = async () => {
     if (!online || !state.info) {
       onToast('请先开启共享网络，再生成邀请码')
@@ -635,13 +699,74 @@ export function ScreenSharePage({
         <header className="share-side-head">
           <div>
             <h2>屏幕共享</h2>
-            <p>{channelName} · EasyTier 虚拟网</p>
+            <p>
+              {channelName} ·{' '}
+              {piikBase ? 'Piik 房间 · P2P 优先 + SFU 兜底' : 'EasyTier 虚拟网'}
+            </p>
           </div>
-          <span className={`share-net-pill ${state.phase}`}>
-            <span className="dot" />
-            {PHASE_LABEL[state.phase]}
-          </span>
+          {(!piikBase || online) && (
+            <span className={`share-net-pill ${state.phase}`}>
+              <span className="dot" />
+              {PHASE_LABEL[state.phase]}
+            </span>
+          )}
         </header>
+
+        <section className="share-card share-piik">
+          <div className="share-card-title">
+            <Radio size={14} strokeWidth={2} />
+            Piik 共享房间
+          </div>
+          {piikBase ? (
+            <>
+              <p className="share-hint">
+                房间在独立窗口中打开：画面直连优先，打不开时自动经你自建的 Piik
+                服务器转发。语音仍走 TeamSpeak，互不影响。
+              </p>
+              <button className="primary-btn" onClick={openHostRoom}>
+                <MonitorUp size={14} />
+                打开共享房间
+              </button>
+              <button className="ghost-btn" onClick={hostInBrowser}>
+                <ExternalLink size={13} />
+                在浏览器中主持共享
+              </button>
+              <p className="share-hint">
+                点「开始共享」后由 RaySpeak 原生采集屏幕/窗口与系统声音；
+                如果房间内提示无法采集，可改用浏览器打开。观看直接在 RaySpeak 窗口即可。
+              </p>
+              <div className="share-room-join">
+                <input
+                  value={roomCode}
+                  maxLength={200}
+                  placeholder="房间号或邀请链接"
+                  onChange={(event) => setRoomCode(event.target.value)}
+                  onKeyDown={(event) => {
+                    if (event.key === 'Enter') joinPiikRoom()
+                  }}
+                />
+                <button
+                  className="ghost-btn"
+                  disabled={!roomCode.trim()}
+                  onClick={joinPiikRoom}
+                >
+                  <Eye size={13} /> 观看
+                </button>
+              </div>
+              <p className="share-hint share-piik-url" title={piikBase}>
+                服务：{piikBase}
+              </p>
+            </>
+          ) : (
+            <p className="share-hint">
+              尚未配置共享服务。到「设置 → 网络与高级 → 屏幕共享服务」填写你自建的 Piik
+              站点地址后，这里会变成房间入口；未配置时仍可使用下方的旧版 EasyTier 组网。
+            </p>
+          )}
+        </section>
+
+        <details className="share-legacy-panel" open={!piikBase}>
+          <summary>旧版 EasyTier 组网（备用）</summary>
 
         {online && state.info ? (
           <>
@@ -1039,6 +1164,7 @@ export function ScreenSharePage({
             </section>
           </>
         )}
+        </details>
       </aside>
 
       <main className="share-main">
@@ -1054,24 +1180,58 @@ export function ScreenSharePage({
             <video ref={localVideo} autoPlay muted playsInline className="share-video" />
           ) : (
             <div className="share-empty">
-              <span className="share-empty-orb" />
-              <MonitorUp size={30} strokeWidth={1.6} />
-              <strong>{online ? '选好画面来源，就可以开始了' : '共享你的屏幕'}</strong>
-              <span>同一 EasyTier 房间内的成员可以实时观看，画面与语音互不干扰。</span>
-              <ol className="share-steps">
-                <li className={online ? 'done' : ''}>
-                  <i>{online ? '✓' : '1'}</i>
-                  开启共享网络
-                </li>
-                <li className={online ? '' : 'muted'}>
-                  <i>2</i>
-                  选择屏幕或窗口
-                </li>
-                <li className={online ? '' : 'muted'}>
-                  <i>3</i>
-                  发送邀请码给好友
-                </li>
-              </ol>
+              {piikBase ? (
+                <>
+                  <span className="share-empty-orb" />
+                  <MonitorUp size={30} strokeWidth={1.6} />
+                  <strong>Piik 共享房间</strong>
+                  <span>
+                    房间在独立窗口运行：直连优先，必要时经你自建的 Piik 服务器转发；
+                    选择画面时使用 RaySpeak 的原生采集，语音仍走 TeamSpeak。
+                  </span>
+                  <ol className="share-steps">
+                    <li>
+                      <i>1</i>
+                      打开共享房间
+                    </li>
+                    <li>
+                      <i>2</i>
+                      选择屏幕或窗口
+                    </li>
+                    <li>
+                      <i>3</i>
+                      把房间号或邀请链接发给好友
+                    </li>
+                  </ol>
+                  <button className="primary-btn" onClick={openHostRoom}>
+                    <MonitorUp size={14} /> 打开共享房间
+                  </button>
+                  <button className="ghost-btn" onClick={hostInBrowser}>
+                    <ExternalLink size={13} /> 在浏览器中主持共享
+                  </button>
+                </>
+              ) : (
+                <>
+                  <span className="share-empty-orb" />
+                  <MonitorUp size={30} strokeWidth={1.6} />
+                  <strong>{online ? '选好画面来源，就可以开始了' : '共享你的屏幕'}</strong>
+                  <span>同一 EasyTier 房间内的成员可以实时观看，画面与语音互不干扰。</span>
+                  <ol className="share-steps">
+                    <li className={online ? 'done' : ''}>
+                      <i>{online ? '✓' : '1'}</i>
+                      开启共享网络
+                    </li>
+                    <li className={online ? '' : 'muted'}>
+                      <i>2</i>
+                      选择屏幕或窗口
+                    </li>
+                    <li className={online ? '' : 'muted'}>
+                      <i>3</i>
+                      发送邀请码给好友
+                    </li>
+                  </ol>
+                </>
+              )}
             </div>
           )}
           {state.viewing && (
@@ -1181,6 +1341,7 @@ export function ScreenSharePage({
           </div>
         )}
 
+        {!piikBase && (
         <div className="share-toolbar">
           {share ? (
             <>
@@ -1299,14 +1460,16 @@ export function ScreenSharePage({
             </>
           )}
         </div>
+        )}
 
         <p className="share-footnote">
           <Gauge size={12} />
-          原生 Windows Graphics Capture 采集，画面不经过浏览器选屏器；EasyTier 只负责组网，不解析画面内容。
-          系统声音可选（WASAPI 进程回环，已排除 RaySpeak 自身），关闭时完全不会采集声音。
+          {piikBase
+            ? '画面与声音在 Piik 房间内传输，P2P 直连优先、必要时自动切换 SFU；RaySpeak 只提供 Windows Graphics Capture 采集帧与系统声音，不参与房间网络传输。'
+            : '原生 Windows Graphics Capture 采集，画面不经过浏览器选屏器；EasyTier 只负责组网，不解析画面内容。系统声音可选（WASAPI 进程回环，已排除 RaySpeak 自身），关闭时完全不会采集声音。'}
         </p>
 
-        {!demoMode && (
+        {!demoMode && !piikBase && (
           <details className="share-diag">
             <summary>
               <Activity size={12} /> 连接诊断

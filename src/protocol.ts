@@ -369,6 +369,9 @@ export const protocol = {
   shareSendSignal: (to: string, message: string) =>
     invoke<void>('share_send_signal', { to, message }),
   shareConnectPeer: (ip: string) => invoke<void>('share_connect_peer', { ip }),
+  openShareRoom: (url: string) => invoke<void>('open_share_room', { url }),
+  openShareRoomExternal: (url: string) =>
+    invoke<void>('open_share_room_external', { url }),
   shareIceServers: () => invoke<string[]>('share_ice_servers'),
   shareCaptureSources: () => invoke<ShareCaptureSourceDto[]>('share_capture_sources'),
   shareCaptureStart: (sourceId: string, resolution: number, frameRate: number) =>
