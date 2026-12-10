@@ -27,7 +27,9 @@ import { isTauri } from '../protocol'
 import { share } from '../share'
 import {
   DEFAULT_CONFIG,
+  hasTurn,
   iceServers,
+  isPrivateSignalUrl,
   isStunUrl,
   isTurnUrl,
   shareConfig,
@@ -285,7 +287,12 @@ export function ScreenSharePage({
     setShareCode(code)
     try {
       await navigator.clipboard.writeText(code)
-      onToast('邀请码已复制，发给同一服务器上的好友')
+      // 内网地址发出去，对方大概率连不上还以为是软件坏了——复制时就提醒。
+      onToast(
+        lanOnly
+          ? '邀请码已复制，但里面是内网地址：只有同一局域网的朋友能连上，跨网络请先切到「自建中继」'
+          : '邀请码已复制，发给好友即可',
+      )
     } catch {
       onToast('剪贴板不可用，请手动复制下方邀请码')
     }
@@ -325,6 +332,10 @@ export function ScreenSharePage({
 
   const failure = host.failure ?? viewer.failure
   const iceList = iceServers(config)
+  // 邀请码里的信令地址：房主自带服务是内网 IP，跨网络必断；中继地址才是公网可达的。
+  const signalUrl = link.url || (provider === 'relay' ? config.relayUrl : '')
+  const lanOnly = isPrivateSignalUrl(signalUrl)
+  const turnReady = hasTurn(config)
 
   return (
     <div className="share-page">
@@ -398,8 +409,14 @@ export function ScreenSharePage({
               <b>{link.room || share.roomCode || '—'}</b>
             </div>
             <div>
-              <span>地址</span>
-              <b title={link.url || ''}>{link.url || '未开始'}</b>
+              <span>
+                地址
+                {lanOnly && <i className="share-lan-tag">仅局域网</i>}
+              </span>
+              <b title={link.url || ''}>
+                {/* 端口前塞一个零宽空格：窄卡片里优先在「:7980」前换行，而不是把端口数字劈成两半 */}
+                {link.url ? link.url.replace(/(:\d+)$/, '\u200B$1') : '未开始'}
+              </b>
             </div>
             <div>
               <span>成员</span>
@@ -432,10 +449,11 @@ export function ScreenSharePage({
             信令只负责「谁在共享、能不能加入、SDP 怎么换」，走 WebSocket；
             画面仍是 WebRTC 点对点，不经过这台服务端。
           </p>
-          {provider === 'local' && link.phase === 'listening' && (
-            <p className="share-hint">
-              这个地址只保证**同一局域网**可达：先确认好友与你在同一网段、Windows 防火墙放行
-              TCP {link.port}；跨网络请把「信令方式」切到自建中继。
+          {lanOnly && (
+            <p className="share-hint share-hint-warn">
+              <b>这个地址只有同一局域网的朋友能连上。</b>
+              外地朋友会卡在「加入房间」这一步，连不上房间。跨网络请把「信令方式」切到
+              <b>自建中继</b>，并在下方 ICE 里填一个 TURN 地址兜底。
             </p>
           )}
         </section>
@@ -604,6 +622,11 @@ export function ScreenSharePage({
             {iceList.length
               ? iceList.map((item) => String(item.urls)).join(' · ')
               : '未配置 STUN，局域网外可能无法直连'}
+          </p>
+          <p className={`share-hint${turnReady ? '' : ' share-hint-warn'}`}>
+            {turnReady
+              ? '已配置 TURN：直连打不通时会自动改走中继转发。'
+              : '未配置 TURN：跨网络时一旦打洞失败（对称 NAT、UDP 被封），画面会一直停在「连接中」。'}
           </p>
           <details className="share-join" open={false}>
             <summary>

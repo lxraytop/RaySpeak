@@ -6979,6 +6979,31 @@ textarea::placeholder {
   color: var(--soft);
 }
 
+.share-hint b {
+  font-weight: 600;
+  color: var(--ink-2);
+}
+
+/* 跨网络必断 / 没有兜底这类「现在就会出问题」的提示，用警示色 */
+.share-hint-warn {
+  color: var(--amber);
+}
+
+.share-hint-warn b {
+  color: inherit;
+}
+
+.share-lan-tag {
+  margin-left: 5px;
+  padding: 0 5px;
+  border-radius: 999px;
+  font-style: normal;
+  font-size: 9.5px;
+  font-weight: 600;
+  color: var(--amber);
+  background: rgba(238, 162, 60, 0.14);
+}
+
 .share-error {
   margin: 0;
   font-size: 11px;

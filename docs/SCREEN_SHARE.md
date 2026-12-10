@@ -52,7 +52,8 @@
 - 地址：房主局域网 IPv4 + `signalPort`（默认 7980），由 Rust 的 `lan_ip()` 给出。
 - 邀请码 `RS3.`：`{ url, room, pin, hostName }` 的 base64url，**不含**服务器地址与密钥。
 - 跨网络：把「信令方式」切到自建中继（见 `docs/SHARE_RELAY.md`），邀请码里的地址
-  换成中继地址，其余流程完全一样。
+  换成中继地址，其余流程完全一样。**注意中继只解决信令**，媒体还要配 TURN 兜底，
+  完整部署步骤见 `docs/SHARE_REMOTE.md`。
 
 ## 五、故障排查
 

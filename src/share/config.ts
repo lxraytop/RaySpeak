@@ -178,3 +178,38 @@ export function iceServers(config: ShareConfig = current): RTCIceServer[] {
 export function hasTurn(config: ShareConfig = current): boolean {
   return isTurnUrl(config.ice.turn)
 }
+
+/**
+ * 信令地址是否只在局域网/本机可达。
+ *
+ * 房主自带信令服务（`provider=local`）时，邀请码里的地址是 `ws://<内网IP>:<端口>`，
+ * 外地朋友根本路由不到——这是「跨网络连不上」最常见的原因，界面上要提前说清楚，
+ * 而不是等对方粘了邀请码才发现进不去房间。
+ */
+export function isPrivateSignalUrl(raw: string): boolean {
+  const value = raw.trim()
+  if (!value) return false
+  let host: string
+  try {
+    host = new URL(value).hostname.toLowerCase()
+  } catch {
+    return false
+  }
+  if (!host) return false
+  if (host === 'localhost' || host.endsWith('.local') || host.endsWith('.lan')) return true
+  // IPv6 回环 / 链路本地
+  if (host.startsWith('[')) {
+    const inner = host.slice(1, -1)
+    return inner === '::1' || inner.startsWith('fe80:') || inner.startsWith('fc') || inner.startsWith('fd')
+  }
+  const parts = host.split('.')
+  if (parts.length !== 4 || parts.some((part) => !/^\d{1,3}$/.test(part))) return false
+  const [a, b] = parts.map(Number)
+  if (a === 127 || a === 10 || a === 0) return true
+  if (a === 192 && b === 168) return true
+  if (a === 172 && b >= 16 && b <= 31) return true
+  if (a === 169 && b === 254) return true
+  // 运营商级 NAT（100.64.0.0/10）：看着像公网，其实外面也进不来
+  if (a === 100 && b >= 64 && b <= 127) return true
+  return false
+}
