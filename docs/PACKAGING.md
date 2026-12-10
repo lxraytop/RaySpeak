@@ -266,3 +266,47 @@ cd .. && npm run app:build
 - [DEVELOPMENT.md](DEVELOPMENT.md) — 调试、维护与工具链细节
 - [ARCHITECTURE.md](ARCHITECTURE.md) — 模块与音频管线
 - [CHANGELOG.md](CHANGELOG.md) — 变更记录
+
+---
+
+## 9. 自研安装器（单文件，自解压）
+
+除了 NSIS，另有一套自研安装器外壳：现代化向导 UI，配置项安装后真正生效。
+
+```bash
+npm run app:build          # 先产出 src-tauri/target/release/rayspeak.exe
+npm run installer:build    # 编译外壳 + 追加 payload，产出单文件安装包
+```
+
+产物：`dist-installer/RaySpeak-Setup-<版本>.exe`（约 80 MB，单文件、免管理员）。
+
+### 9.1 结构
+
+| 位置 | 说明 |
+| --- | --- |
+| `installer/src/payload.rs` | 读自身 exe 尾部的归档，流式解压并报进度 |
+| `installer/src/install.rs` | 安装/卸载动作：解压、写配置、快捷方式、注册表 |
+| `installer/ui/` | 纯静态 HTML/CSS/JS（`withGlobalTauri`，无打包步骤） |
+| `scripts/build-installer.mjs` | 编译外壳并把 payload 追加到尾部 |
+
+文件布局：`[PE][数据块…][索引 JSON][索引长度 u32 LE][魔数 RSPKPY01]`。
+索引里的 `base` 是 PE 长度，卸载器就是把前 `base` 个字节拷进安装目录。
+
+### 9.2 行为
+
+- 默认装到 `%LOCALAPPDATA%\Programs\RaySpeak`，可改路径；桌面/开始菜单快捷方式、开机自启可选。
+- 写入 `HKCU\...\Uninstall\RaySpeak`（应用和功能里可卸载）与 `HKCU\...\Run`（自启）。
+- 安装目录里生成 `Uninstall RaySpeak.exe --uninstall`：移除快捷方式、注册表、安装目录，
+  可选保留用户数据（默认保留）。
+- 向导里的应用配置写进 `%APPDATA%\gg.rayspeak.app\install.json`。
+
+### 9.3 App 侧如何生效
+
+- Rust：`get_install_config` 命令读 `install.json`；`server` 字段会覆盖内置的 `SERVER_ADDR`
+  （私有部署用），其余字段只作为默认值。
+- 前端：`src/installConfig.ts` 在启动时按「配置指纹」套用一次（昵称、降噪、输入模式、音量、
+  共享画质与信令端口），指纹不变不会重复套用，用户在设置页改过的值不会被覆盖。
+
+> payload 里的 `rayspeak.exe` 必须是最新 release 构建：改了 App 代码后要重新
+> `npm run app:build`（或 `cargo build --release`）再 `npm run installer:build`。
+

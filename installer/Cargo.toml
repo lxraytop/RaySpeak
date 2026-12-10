@@ -1,0 +1,26 @@
+[workspace]
+
+[package]
+name = "rayspeak-installer"
+version = "0.3.0"
+description = "RaySpeak 安装程序（自解压外壳）"
+edition = "2021"
+rust-version = "1.77.2"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [] }
+tauri-plugin-dialog = "2"
+# 安装器与卸载器共用同一个 WebView2 用户数据目录，同时开两个会创建 WebView 失败，
+# 单实例保护让后启动的那个直接退出。
+tauri-plugin-single-instance = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+# payload 用 raw deflate 压缩，安装时流式解压，边解边报进度。
+flate2 = "1"
+
+[profile.release]
+opt-level = "s"
+strip = true

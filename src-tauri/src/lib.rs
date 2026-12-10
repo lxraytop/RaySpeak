@@ -6,6 +6,7 @@ use std::time::Duration;
 
 mod audio;
 mod audio_volc;
+mod install_config;
 mod micdiag;
 mod share;
 
@@ -29,6 +30,31 @@ const AVATAR_LIMIT: usize = 200_000;
 const AVATAR_DOWNLOAD_LIMIT: u64 = 2 * 1024 * 1024;
 
 static EXTRA_SECRETS: OnceLock<Mutex<Vec<String>>> = OnceLock::new();
+
+/// 本次运行实际连接的服务器地址：安装器可以在 install.json 里覆盖内置默认值。
+static ACTIVE_ADDR: OnceLock<Mutex<String>> = OnceLock::new();
+
+fn set_active_addr(addr: &str) {
+    let slot = ACTIVE_ADDR.get_or_init(|| Mutex::new(SERVER_ADDR.to_string()));
+    *slot.lock().unwrap() = addr.to_string();
+}
+
+fn active_addr() -> String {
+    ACTIVE_ADDR
+        .get()
+        .map(|slot| slot.lock().unwrap().clone())
+        .unwrap_or_else(|| SERVER_ADDR.to_string())
+}
+
+fn host_of(addr: &str) -> String {
+    // IPv6 形如 [::1]:9987
+    if let Some(rest) = addr.strip_prefix('[') {
+        return rest.split(']').next().unwrap_or("").to_string();
+    }
+    addr.rsplit_once(':')
+        .map(|(host, _)| host.to_string())
+        .unwrap_or_else(|| addr.to_string())
+}
 
 fn register_secret(host: &str) {
     let host = host.trim();
@@ -90,7 +116,7 @@ fn transfer_host(bridge: &Bridge) -> String {
         .lock()
         .unwrap()
         .clone()
-        .unwrap_or_else(|| SERVER_HOST.to_string())
+        .unwrap_or_else(|| host_of(&active_addr()))
 }
 
 struct Bridge {
@@ -263,6 +289,9 @@ struct AppInfoDto {
 fn clean_error(message: impl std::fmt::Display) -> String {
     let mut text = message.to_string();
     let mut secrets = vec![SERVER_ADDR.to_string(), SERVER_HOST.to_string()];
+    let current = active_addr();
+    secrets.push(current.clone());
+    secrets.push(host_of(&current));
     if let Some(extra) = EXTRA_SECRETS.get() {
         secrets.extend(extra.lock().unwrap().iter().cloned());
     }
@@ -692,12 +721,17 @@ async fn connect_server(
     let job_app = app.clone();
     let job_bridge = bridge.clone();
     let resolved_host = bridge.resolved_host.clone();
+    // 安装器可以在 install.json 里指定私有部署的服务器；没配就用内置默认。
+    let server_addr = install_config::server_override(&app).unwrap_or_else(|| SERVER_ADDR.to_string());
+    set_active_addr(&server_addr);
+    register_secret(&server_addr);
+    register_secret(&host_of(&server_addr));
     run_proto(bridge, move |runtime| {
         runtime.block_on(async move {
             let identity = load_identity(&job_app)?;
             let mut client = Client::new(
                 identity,
-                SERVER_ADDR.to_string(),
+                server_addr,
                 nickname,
                 ClientOptions {
                     server_password: if password.is_empty() {
@@ -1382,6 +1416,12 @@ async fn get_server_info(state: State<'_, Arc<Bridge>>) -> Result<ServerInfoDto,
     .await
 }
 
+/// 安装器写入的默认配置（install.json）；不是安装器装的机器返回 null。
+#[tauri::command]
+fn get_install_config(app: AppHandle) -> Option<serde_json::Value> {
+    install_config::read(&app)
+}
+
 #[tauri::command]
 fn get_app_info(app: AppHandle) -> Result<AppInfoDto, String> {
     let data_dir = app
@@ -2048,6 +2088,7 @@ pub fn run() {
             get_stats,
             get_server_info,
             get_app_info,
+            get_install_config,
             open_data_dir,
             list_files,
             upload_file,

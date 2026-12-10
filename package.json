@@ -11,7 +11,8 @@
     "preview": "vite preview",
     "tauri": "tauri",
     "app:dev": "node scripts/tauri-run.mjs dev",
-    "app:build": "node scripts/tauri-run.mjs build"
+    "app:build": "node scripts/tauri-run.mjs build",
+    "installer:build": "node scripts/build-installer.mjs"
   },
   "dependencies": {
     "@tauri-apps/api": "^2.0.0",

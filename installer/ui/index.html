@@ -1,0 +1,65 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>RaySpeak 安装程序</title>
+    <link rel="stylesheet" href="./style.css" />
+  </head>
+  <body>
+    <div class="shell" id="shell">
+      <aside class="brand">
+        <div class="brand-top">
+          <div class="brand-logo">
+            <img src="./logo.png" alt="" draggable="false" />
+          </div>
+          <div class="brand-name">
+            <strong>RaySpeak</strong>
+            <span id="brandVersion">—</span>
+          </div>
+        </div>
+
+        <div class="brand-copy">
+          <h1 id="brandTitle">安装向导</h1>
+          <p id="brandLead">几分钟内完成安装，所有选项都可以在安装后随时修改。</p>
+        </div>
+
+        <ol class="steps" id="steps"></ol>
+
+        <div class="brand-foot">
+          <span class="dot"></span>
+          <span id="brandFoot">本地安装 · 不联网上传任何数据</span>
+        </div>
+      </aside>
+
+      <main class="content">
+        <header class="titlebar" data-tauri-drag-region>
+          <div class="titlebar-text" data-tauri-drag-region>
+            <span id="stepTitle">欢迎</span>
+            <em id="stepHint"></em>
+          </div>
+          <div class="window-buttons">
+            <button class="win-btn" id="btnMin" title="最小化" aria-label="最小化">
+              <svg viewBox="0 0 12 12"><path d="M2 6h8" /></svg>
+            </button>
+            <button class="win-btn danger" id="btnClose" title="关闭" aria-label="关闭">
+              <svg viewBox="0 0 12 12"><path d="M2.5 2.5l7 7M9.5 2.5l-7 7" /></svg>
+            </button>
+          </div>
+        </header>
+
+        <section class="body" id="body"></section>
+
+        <footer class="footer">
+          <div class="footer-note" id="footerNote"></div>
+          <div class="footer-actions">
+            <button class="btn ghost" id="btnBack">上一步</button>
+            <button class="btn primary" id="btnNext">下一步</button>
+          </div>
+        </footer>
+      </main>
+    </div>
+
+    <script src="./app.js"></script>
+  </body>
+</html>

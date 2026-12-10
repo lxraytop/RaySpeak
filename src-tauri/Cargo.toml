@@ -14,6 +14,12 @@ tauri-build = { version = "2", features = [] }
 # 编译 shim/volc_audio.cc（仅在本地 volc-sdk/ 存在时）
 cc = "1"
 
+[features]
+# 让 cargo 直接构建的产物也走内嵌资源。不带这个特性时 tauri-build 会按 dev 模式
+# 编译，exe 启动后去连 vite dev server（http://localhost:5173），不能拿去分发。
+# tauri CLI（npm run app:build）会自动带上它。
+custom-protocol = ["tauri/custom-protocol"]
+
 [dependencies]
 tauri = { version = "2", features = [] }
 tauri-plugin-dialog = "2"

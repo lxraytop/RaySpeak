@@ -91,6 +91,31 @@ export interface AppInfoDto {
   dataDir: string
 }
 
+/** 安装器写入 %APPDATA%\gg.rayspeak.app\install.json 的默认配置 */
+export interface InstallConfigDto {
+  version?: string
+  installedAt?: number
+  installDir?: string
+  server?: string
+  nickname?: string
+  audio?: {
+    denoise?: string
+    inputMode?: string
+    inputVolume?: number
+    outputVolume?: number
+  }
+  share?: {
+    provider?: string
+    signalPort?: number
+    quality?: {
+      resolution?: number
+      frameRate?: number
+      bitrateMbps?: number
+      systemAudio?: boolean
+    }
+  }
+}
+
 export interface MessageEvent {
   invokerClid: number
   invokerUid: string
@@ -294,6 +319,7 @@ export const protocol = {
   getStats: () => invoke<StatsDto>('get_stats'),
   getServerInfo: () => invoke<ServerInfoDto>('get_server_info'),
   getAppInfo: () => invoke<AppInfoDto>('get_app_info'),
+  getInstallConfig: () => invoke<InstallConfigDto | null>('get_install_config'),
   openDataDir: () => invoke<void>('open_data_dir'),
   listFiles: (channelId: string) => invoke<FileDto[]>('list_files', { channelId }),
   uploadFile: (channelId: string, localPath: string) =>

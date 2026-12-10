@@ -1,0 +1,6 @@
+{
+  "identifier": "default",
+  "description": "安装程序主窗口",
+  "windows": ["main"],
+  "permissions": ["core:default", "dialog:default"]
+}

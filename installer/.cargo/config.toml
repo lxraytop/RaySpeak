@@ -1,0 +1,4 @@
+# 系统代理（127.0.0.1:7897）未运行时，cargo 会因为代理连不上而拉取失败。
+[http]
+proxy = ""
+check-revoke = false

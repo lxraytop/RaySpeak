@@ -60,6 +60,7 @@ import {
   saveSettings,
   type Settings,
 } from './settings'
+import { applyInstallConfig } from './installConfig'
 import { renderTsText, stripTsTags } from './utils/tsText'
 import { parseRayLink, rayInviteLink } from './components/MessageText'
 import { channelIconUrl, groupIconUrl, registerChannelIcon, registerGroupIcon } from './utils/icons'
@@ -342,6 +343,17 @@ export default function App() {
     applySettings(settings)
     saveSettings(settings)
   }, [settings])
+
+  // 安装器写入的默认配置：只在配置指纹变化时套用一次，用户改过的设置不会被覆盖。
+  useEffect(() => {
+    let cancelled = false
+    applyInstallConfig().then((patch) => {
+      if (!cancelled && patch) setSettings((prev) => ({ ...prev, ...patch }))
+    })
+    return () => {
+      cancelled = true
+    }
+  }, [])
 
   useEffect(() => {
     if (settings.theme !== 'system') return
