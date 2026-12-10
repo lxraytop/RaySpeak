@@ -682,7 +682,7 @@ export function SettingsPage({
 
   const copyDiagnostics = async () => {
     const payload = {
-      app: `RaySpeak ${appInfo?.version ?? '0.3.0'}`,
+      app: `RaySpeak ${appInfo?.version ?? '0.5.0'}`,
       dataDir: appInfo?.dataDir ?? 'unknown',
       connected,
       latency,
@@ -881,7 +881,7 @@ export function SettingsPage({
 
         <footer className="settings-nav-foot">
           <span className="version-pill">
-            v{appInfo?.version ?? '0.3.0'} · 协议接入
+            v{appInfo?.version ?? '0.5.0'} · 协议接入
           </span>
           <span>协议内核 tsclient-rs</span>
         </footer>
@@ -2409,7 +2409,7 @@ export function SettingsPage({
                   <h2>RaySpeak</h2>
                   <p>为 TeamSpeak 打造的现代第三方桌面客户端</p>
                   <span className="version-pill">
-            v{appInfo?.version ?? '0.3.0'} · 协议接入
+            v{appInfo?.version ?? '0.5.0'} · 协议接入
           </span>
                 </div>
               </section>
