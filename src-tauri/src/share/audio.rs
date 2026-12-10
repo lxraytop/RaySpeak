@@ -135,6 +135,20 @@ impl AudioSession {
         out
     }
 
+    /// 取出最多 `max_frames` 帧，保持**交织**（L R L R …）的 f32 样本。
+    ///
+    /// Opus 编码器要的正是这个布局，Rust 侧媒体栈直接用它，不需要再转 planar。
+    pub fn read_interleaved(&self, max_frames: usize) -> Vec<f32> {
+        let channels = self.info.channels as usize;
+        let mut ring = self.samples.lock().unwrap();
+        let available = (ring.len() / channels).min(max_frames);
+        let take = available * channels;
+        if take == 0 {
+            return Vec::new();
+        }
+        ring.drain(..take).collect()
+    }
+
     pub async fn stop(&self) {
         self.stop.store(true, Ordering::Release);
         let thread = self.thread.lock().unwrap().take();

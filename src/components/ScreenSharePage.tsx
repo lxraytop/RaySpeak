@@ -88,6 +88,8 @@ export function ScreenSharePage({
   const [settingsOpen, setSettingsOpen] = useState(false)
   const [failureOpen, setFailureOpen] = useState(false)
   const [theater, setTheater] = useState(false)
+  /** 采集哪块显示器（DXGI 输出序号）；undefined = 第一块已连接桌面的 */
+  const [output, setOutput] = useState<number | undefined>(undefined)
   const [relayDraft, setRelayDraft] = useState(config.relayUrl)
   const [roomDraft, setRoomDraft] = useState(config.relayRoom)
   const stageRef = useRef<HTMLDivElement>(null)
@@ -108,6 +110,11 @@ export function ScreenSharePage({
 
   useEffect(() => {
     void share.init()
+  }, [])
+
+  // 显示器列表由 Rust 侧枚举（DXGI 输出），进页面拉一次就够。
+  useEffect(() => {
+    void share.refreshSources()
   }, [])
 
   useEffect(() => {
@@ -206,21 +213,22 @@ export function ScreenSharePage({
   /**
    * 开始或切换共享。
    *
-   * 采集来源由 WebView2 原生选择器负责（`getDisplayMedia`），这里不再枚举来源，
-   * 所以「点按钮 → 系统弹出选择器 → 选完直接开始」，少一次点击。
+   * 采集来源是 DXGI 显示器输出：粒度就是显示器，没有「选窗口」。
+   * 多显示器时在设置里选；共享中换显示器会重建采集与编码器，观众不用重连。
    */
   const startOrSwitch = async () => {
     setSettingsOpen(false)
     setBusy('source')
     try {
       if (host.phase === 'live') {
-        const failure = await share.switchSource()
+        const failure = await share.switchSource(output)
         if (failure) onToast(failure.message)
         return
       }
       const failure = await share.startShare(config.quality, {
         degradation: config.degradation,
         pin,
+        output,
       })
       if (failure) {
         if (needsFailureHelp(failure)) setFailureOpen(true)
@@ -299,6 +307,12 @@ export function ScreenSharePage({
       return
     }
     share.setQuality(next)
+  }
+
+  /** 换显示器：共享中直接热切换，否则留给下一次开始共享。 */
+  const applyOutput = (next: number) => {
+    setOutput(next)
+    if (host.phase === 'live') void share.switchSource(next)
   }
 
   const handlePlayBlocked = useCallback(() => share.markViewerNeedsPlay(), [])
@@ -740,16 +754,18 @@ export function ScreenSharePage({
           <ShareSettings
             quality={config.quality}
             degradation={config.degradation}
-
+            sources={state.sources}
+            output={output != null ? `output:${output}` : state.sources[0]?.id}
             disabled={host.phase === 'starting'}
             onChange={applyQuality}
+            onChangeOutput={applyOutput}
             onChangeDegradation={(mode) => void share.setDegradation(mode)}
           />
         )}
 
         <p className="share-footnote">
           <Gauge size={12} />
-          WebView2 原生采集（Windows Graphics Capture 内核），H.264 硬编优先；控制面
+          DXGI 桌面复制采集 + NVENC 硬编（H.264），Rust 侧 WebRTC 直发；控制面
           {provider === 'relay' ? '走自建中继' : '走本机信令服务'}，画面走 WebRTC
           {iceList.length > 1 ? '（STUN 直连，失败时可用 TURN 兜底）' : ''}。
         </p>
@@ -779,9 +795,13 @@ export function ScreenSharePage({
                 <span>观众</span>
                 <b>{host.viewers.length}</b>
                 <span>采集方式</span>
-                <b>WebView2 原生（WGC 内核）</b>
+                <b>DXGI 桌面复制 + NVENC 硬编（Rust 媒体栈）</b>
                 <span>采集源</span>
-                <b>{host.stats ? `${host.stats.width}×${host.stats.height} · ${host.stats.surface}` : '—'}</b>
+                <b>
+                  {host.stats
+                    ? `${host.stats.width}×${host.stats.height} · ${host.stats.surface === 'monitor' ? '显示器' : host.stats.surface}`
+                    : '—'}
+                </b>
                 <span>采集帧率</span>
                 <b>{host.stats ? `${host.stats.fps}fps` : '—'}</b>
                 <span>发送缩放</span>
@@ -799,8 +819,8 @@ export function ScreenSharePage({
                 <b>{encode?.codec || '—'}</b>
                 <span>编码器</span>
                 <b>{encode?.encoder || '浏览器未上报'}</b>
-                <span>降分辨率次数</span>
-                <b>{encode ? `${encode.resolutionChanges} 次` : '—'}</b>
+                <span>链路重建次数</span>
+                <b>{encode ? `${encode.rebuilds ?? 0} 次` : '—'}</b>
                 <span>编码耗时</span>
                 <b>{encode && encode.encodeMs > 0 ? `${encode.encodeMs.toFixed(1)}ms / 帧` : '—'}</b>
                 <span>发送码率</span>

@@ -42,8 +42,13 @@ pub enum Profile {
 /// 编码器配置。
 #[derive(Debug, Clone)]
 pub struct EncoderConfig {
+    /// 编码输出尺寸。
     pub width: u32,
     pub height: u32,
+    /// 输入纹理尺寸。与输出尺寸相同时不做缩放；不同时由 NVENC 在编码器内部缩放
+    /// （采集仍然按显示器原生尺寸抓帧，只在编码这一段降分辨率）。
+    pub input_width: u32,
+    pub input_height: u32,
     /// 目标帧率。DXGI 按显示器刷新率交付，编码器按这个值做码控。
     pub fps: u32,
     /// 目标码率（bps）。
@@ -58,6 +63,8 @@ impl Default for EncoderConfig {
         EncoderConfig {
             width: 1920,
             height: 1200,
+            input_width: 1920,
+            input_height: 1200,
             fps: 60,
             bitrate: 8_000_000,
             gop_length: 60,
@@ -275,8 +282,9 @@ impl NvencEncoder {
         let mut reg: NV_ENC_REGISTER_RESOURCE = unsafe { std::mem::zeroed() };
         reg.version = self.rung.register_resource_ver();
         reg.resourceType = NV_ENC_INPUT_RESOURCE_TYPE::DIRECTX;
-        reg.width = self.config.width;
-        reg.height = self.config.height;
+        // 注册的是**输入纹理**的尺寸，可以和编码输出尺寸不同（此时 NVENC 内部缩放）。
+        reg.width = self.config.input_width;
+        reg.height = self.config.input_height;
         reg.pitch = 0;
         reg.subResourceIndex = 0;
         reg.resourceToRegister = texture;
@@ -364,8 +372,8 @@ impl NvencEncoder {
     fn encode_mapped(&self, mapped: NV_ENC_INPUT_PTR, out: &mut Vec<u8>) -> Result<EncodedFrame> {
         let mut pic: NV_ENC_PIC_PARAMS = unsafe { std::mem::zeroed() };
         pic.version = self.rung.pic_params_ver();
-        pic.inputWidth = self.config.width;
-        pic.inputHeight = self.config.height;
+        pic.inputWidth = self.config.input_width;
+        pic.inputHeight = self.config.input_height;
         pic.inputPitch = 0;
         pic.encodePicFlags = 0;
         pic.frameIdx = self.frame_index;

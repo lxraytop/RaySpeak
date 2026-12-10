@@ -100,6 +100,8 @@ export interface ShareEncodeStats {
   encodeMs: number
   /** 编码器累计降分辨率次数；>0 说明画面被缩小过 */
   resolutionChanges: number
+  /** Rust 媒体链路重建次数（共享中切画质档位 / 改分辨率 / 换显示器 / 桌面复制失效） */
+  rebuilds?: number
 }
 
 /** 媒体链路类型：直连（STUN 打洞成功）或中继（TURN）。 */

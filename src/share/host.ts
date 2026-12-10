@@ -56,6 +56,8 @@ export class HostShare {
   private session: ShareSessionInfo | null = null
   private pin = ''
   private media: ShareMediaInfoDto | null = null
+  /** 当前采集的显示器序号（DXGI 输出）。 */
+  private output: number | undefined
   private viewers = new Map<string, HostViewer>()
   private admitted = new Set<string>()
   private announceTimer: number | null = null
@@ -100,7 +102,7 @@ export class HostShare {
   /** 开始共享。返回 null 表示成功；失败时状态已更新（cancelled 或 error）。 */
   async start(
     quality: ShareQuality,
-    options: StartShareOptions & { pin?: string } = {},
+    options: StartShareOptions & { pin?: string; output?: number } = {},
   ): Promise<ShareFailure | null> {
     if (this.phase === 'starting' || this.phase === 'live') return null
     if (!this.deps.ready()) {
@@ -125,11 +127,34 @@ export class HostShare {
 
     const normalized = normalizeQuality(quality)
     const { protocol } = await import('../protocol')
+
+    // 先摸清显示器：既为了给采集指定输出，也为了按真实像素数算码率。
+    let output = options.output
+    let outputName = '整个屏幕'
+    let sourceWidth = 0
+    let sourceHeight = 0
+    try {
+      const outputs = await protocol.shareMediaOutputs()
+      const usable = outputs.filter((item) => item.attachedToDesktop)
+      if (output == null && usable.length) output = usable[0].index
+      const picked = outputs.find((item) => item.index === output)
+      if (picked) {
+        sourceWidth = picked.width
+        sourceHeight = picked.height
+        outputName = picked.name ? `${picked.name}（${picked.width}×${picked.height}）` : '整个屏幕'
+      }
+    } catch {
+      // 枚举失败不致命：交给 Rust 侧用默认输出。
+    }
+
     let info: ShareMediaInfoDto
     try {
       info = await protocol.shareMediaStart({
         fps: normalized.frameRate,
-        bitrate: screenBitrate(normalized, normalized.frameRate, 0, 0),
+        bitrate: screenBitrate(normalized, normalized.frameRate, sourceWidth, sourceHeight),
+        resolution: normalized.resolution,
+        audio: normalized.systemAudio,
+        output,
         uplinkCap: DEFAULT_UPLINK_CAP,
         iceServers: iceServers(config).map((server) => ({
           urls: Array.isArray(server.urls) ? server.urls : [server.urls],
@@ -147,9 +172,10 @@ export class HostShare {
     }
 
     this.media = info
+    this.output = output
     const source = {
       id: `output:${info.width}x${info.height}`,
-      name: '整个屏幕',
+      name: outputName,
       kind: 'monitor' as const,
       width: info.width,
       height: info.height,
@@ -164,8 +190,7 @@ export class HostShare {
       sourceName: source.name,
       sourceKind: source.kind,
       quality: normalized,
-      // 系统声音暂未接进 Rust 媒体栈。
-      hasAudio: false,
+      hasAudio: info.hasAudio,
       paused: false,
       startedAt: Date.now(),
       viewers: 0,
@@ -175,7 +200,7 @@ export class HostShare {
     this.deps.patch({ session, source, stream: null, audioError: null, stats: null, encode: null })
     this.broadcast({ t: 'announce', v: 2, s: session })
     this.deps.log(
-      `开始共享：${info.width}×${info.height} · ${info.pathDesc} · ${info.profile}@${info.level} · NVENC API ${info.driverVersion}`,
+      `开始共享：采集 ${info.width}×${info.height} → 编码 ${info.encodeWidth}×${info.encodeHeight} · ${info.pathDesc} · ${info.profile}@${info.level} · NVENC API ${info.driverVersion}${info.hasAudio ? ' · 含系统声音' : ''}`,
     )
     this.startAnnouncer()
     this.startStats()
@@ -190,18 +215,52 @@ export class HostShare {
   /**
    * 共享中切换来源。
    *
-   * Rust 侧固定采集整个屏幕（DXGI Desktop Duplication 的输出），没有「选窗口」这回事。
-   * 保留方法是为了不破坏调用方；直接给一条明确的失败说明。
+   * DXGI Desktop Duplication 的粒度是**显示器**，没有「选窗口」这回事；
+   * 换显示器可以热切换（Rust 侧重建采集与编码器，观众按带内 SPS 自动跟上）。
    */
-  async switchSource(_options: SwitchSourceOptions = {}): Promise<ShareFailure | null> {
-    if (this.phase !== 'live') return null
-    const failure = classifyShareFailure(
-      new Error('source/unsupported|硬件采集固定共享整个屏幕，暂不支持切换到单个窗口'),
-      'source',
-    )
-    this.deps.patch({ failure: null })
-    this.deps.log('硬件采集固定共享整个屏幕，暂不支持切换到单个窗口')
-    return failure
+  async switchSource(
+    options: SwitchSourceOptions & { output?: number } = {},
+  ): Promise<ShareFailure | null> {
+    if (this.phase !== 'live' || !this.session) return null
+    if (options.output == null || options.output === this.output) {
+      const failure = classifyShareFailure(
+        new Error('source/unsupported|硬件采集按显示器工作，暂不支持切换到单个窗口'),
+        'source',
+      )
+      this.deps.patch({ failure: null })
+      this.deps.log('硬件采集按显示器工作，暂不支持切换到单个窗口')
+      return failure
+    }
+    const { protocol } = await import('../protocol')
+    try {
+      const info = await protocol.shareMediaReconfigure({ output: options.output })
+      this.media = info
+      this.output = options.output
+      const outputs = await protocol.shareMediaOutputs().catch(() => [])
+      const picked = outputs.find((item) => item.index === options.output)
+      const sourceName = picked?.name
+        ? `${picked.name}（${picked.width}×${picked.height}）`
+        : '整个屏幕'
+      const source = {
+        id: `output:${info.width}x${info.height}`,
+        name: sourceName,
+        kind: 'monitor' as const,
+        width: info.width,
+        height: info.height,
+        primary: true,
+      }
+      const session = { ...this.session, sourceName, name: sourceName }
+      this.session = session
+      this.deps.patch({ session, source })
+      this.broadcast({ t: 'announce', v: 2, s: session })
+      this.deps.log(`已切换到 ${sourceName}`)
+      return null
+    } catch (error) {
+      const failure = classifyShareFailure(error, 'source')
+      this.deps.patch({ failure: null })
+      this.deps.log(`切换显示器失败：${error instanceof Error ? error.message : String(error)}`)
+      return failure
+    }
   }
 
   pause() {
@@ -232,8 +291,12 @@ export class HostShare {
   /**
    * 共享中调整画质。
    *
-   * 码率可以热更新（NVENC 支持运行时重配）；**分辨率与帧率档位在链路初始化时定死**，
-   * 共享中调整需要重新开始共享。
+   * 码率走 NVENC 运行时重配；分辨率靠 NVENC 内部缩放；帧率只是采集线程的节流间隔。
+   * 三样都不需要动 WebRTC 连接：改分辨率时 Rust 侧重建编码器，新码流第一个 IDR
+   * 自带新的 SPS/PPS，浏览器按带内参数集直接切分辨率，观众端无感。
+   *
+   * 唯一不能热切换的是**系统声音**：音频轨在建连接时就定了，中途加轨要重新协商，
+   * 所以开关变化只提示需要重新开始共享。
    */
   async updateQuality(quality: ShareQuality) {
     const next = normalizeQuality(quality)
@@ -244,14 +307,28 @@ export class HostShare {
 
     const { protocol } = await import('../protocol')
     const bitrate = screenBitrate(next, next.frameRate, media.width, media.height)
-    await protocol.shareMediaSetBitrate(bitrate).catch(() => {})
+    let info = media
+    try {
+      info = await protocol.shareMediaReconfigure({
+        fps: next.frameRate,
+        bitrate,
+        resolution: next.resolution,
+      })
+      this.media = info
+    } catch (error) {
+      this.deps.log(`调整画质失败：${error instanceof Error ? error.message : String(error)}`)
+      return
+    }
 
-    const updated = { ...session, quality: next, hasAudio: false }
+    const updated = { ...session, quality: next, hasAudio: info.hasAudio }
     this.session = updated
     this.deps.patch({ session: updated })
-    if (next.frameRate !== media.fps) {
-      this.deps.log('帧率与分辨率档位在开始共享时生效，共享中调整需要重新开始共享')
+    if (next.systemAudio !== info.hasAudio) {
+      this.deps.log('系统声音的开关需要重新开始共享才生效（音频轨在建立连接时就定了）')
     }
+    this.deps.log(
+      `画质已切换：编码 ${info.encodeWidth}×${info.encodeHeight} @ ${info.fps}fps · ${info.profile}@${info.level}`,
+    )
     this.broadcast({ t: 'announce', v: 2, s: updated })
   }
 
@@ -458,6 +535,10 @@ export class HostShare {
         .then(({ protocol }) => protocol.shareMediaStats())
         .then((stats: ShareMediaStatsDto) => {
           if (!stats.running) return
+          // Rust 侧重建链路后（切档位 / 改分辨率 / 换显示器）以它的 info 为准。
+          if (stats.info) this.media = stats.info
+          const media = this.media
+          if (!media) return
           const now = performance.now()
           const dt = Math.max(0.001, (now - lastAt) / 1000)
           const fps = (stats.capture.frames - lastFrames) / dt
@@ -473,8 +554,8 @@ export class HostShare {
           }
           const encode: ShareEncodeStats = {
             fps: Math.round(fps),
-            width: media.width,
-            height: media.height,
+            width: media.encodeWidth,
+            height: media.encodeHeight,
             bitrateKbps: Math.round(stats.capture.bitrateMbps * 1000),
             availableKbps: 0,
             limitation: 'none',
@@ -482,7 +563,9 @@ export class HostShare {
             codec: 'h264',
             targetKbps: Math.round(stats.effectiveBitrate / 1000),
             encodeMs: stats.capture.encodeMs,
+            // 硬编恒定码率，不会因为带宽不足被浏览器偷偷降分辨率。
             resolutionChanges: 0,
+            rebuilds: stats.capture.rebuilds,
           }
           this.deps.patch({ stats: capture, encode })
 
@@ -521,6 +604,7 @@ export class HostShare {
     const { protocol } = await import('../protocol')
     await protocol.shareMediaStop().catch(() => {})
     this.media = null
+    this.output = undefined
     this.viewers.clear()
     this.admitted.clear()
     this.paused = false

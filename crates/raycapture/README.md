@@ -142,6 +142,8 @@ NVENCAPI_STRUCT_VERSION(ver) = NVENCAPI_VERSION | (ver << 16) | (0x7 << 28)
 | `force_keyframe()` | 强制下一帧为关键帧（新观众接入时用） |
 | `sps()` | 首帧之后的 SPS 解析结果 |
 | `path()` | `ZeroCopy` 或 `CpuBridge` |
+| `width()` / `height()` | 采集尺寸（显示器原生） |
+| `encode_width()` / `encode_height()` | 编码尺寸；配了 `encode_size` 时更小 |
 | `capabilities()` | 最大分辨率、MB/s 上限等 |
 
 ### `CaptureConfig`
@@ -151,10 +153,26 @@ CaptureConfig {
     fps: 60,              // 目标帧率，采集按刷新率交付，由调用方节流
     bitrate: 8_000_000,   // 目标码率（bps）
     output: None,         // 采哪个显示器，None = 第一个已连接桌面的
+    encode_size: None,    // 编码输出尺寸，None = 按采集尺寸原样编码
     gop_length: 60,       // 关键帧间隔（帧）
     profile: Profile::Main,
 }
 ```
+
+### 降分辨率：交给 NVENC，不要自己缩放
+
+`encode_size` 给一个比采集尺寸小的值时，采集仍然按显示器原生尺寸抓帧，
+**缩放在 NVENC 内部完成**：不需要额外的缩放纹理，也不会多做一次 CPU 搬运，
+而且跨适配器中转拷的字节数不变、编码反而更快。实测 1920×1200 → 1280×720：
+
+| 环节 | 原画 | 降到 720p |
+|---|---|---|
+| NVENC 硬编 | 4.94 ms | **2.93 ms** |
+| 输出 SPS | 1920×1200 Main@5.0 | 1280×720 Main@3.2 |
+
+所以画质档位可以**热切换**：丢掉旧 `ScreenEncoder` 重建一个，新码流第一个 IDR
+自带新的 SPS/PPS，浏览器按带内参数集直接切分辨率，观众端不需要重新协商。
+注意宽高必须是偶数，超过采集尺寸的值会被压回采集尺寸（绝不放大）。
 
 ### `h264` 模块
 

@@ -361,6 +361,11 @@ export const protocol = {
   shareMediaStart: (options: ShareMediaStartDto) =>
     invoke<ShareMediaInfoDto>('share_media_start', { options }),
   shareMediaStop: () => invoke<void>('share_media_stop'),
+  /** 列出可采集的显示器 */
+  shareMediaOutputs: () => invoke<ShareMediaOutputDto[]>('share_media_outputs'),
+  /** 共享中改画质：码率 / 帧率 / 分辨率档位都立刻生效，观众不用重连 */
+  shareMediaReconfigure: (options: ShareMediaReconfigureDto) =>
+    invoke<ShareMediaInfoDto>('share_media_reconfigure', { options }),
   /** 为某个观众建连接并返回完整 offer SDP（已等 ICE 收集完成） */
   shareMediaOffer: (viewer: string) => invoke<string>('share_media_offer', { viewer }),
   shareMediaAnswer: (viewer: string, sdp: string) =>
@@ -421,14 +426,40 @@ export interface ShareMediaStartDto {
   bitrate?: number
   /** 采集哪个显示器；省略 = 第一个已连接桌面的 */
   output?: number
+  /** 目标短边（像素）；0 或省略 = 原画 */
+  resolution?: number
+  /** 是否带系统声音 */
+  audio?: boolean
   /** 上行总预算（bps），多观众时按人数平分 */
   uplinkCap?: number
   iceServers?: ShareMediaIceServerDto[]
 }
 
-export interface ShareMediaInfoDto {
+export interface ShareMediaReconfigureDto {
+  fps?: number
+  bitrate?: number
+  /** 目标短边（像素）；0 = 原画 */
+  resolution?: number
+  /** 换一块显示器采集（DXGI 输出序号） */
+  output?: number
+}
+
+export interface ShareMediaOutputDto {
+  index: number
+  name: string
   width: number
   height: number
+  attachedToDesktop: boolean
+  adapterIndex: number
+}
+
+export interface ShareMediaInfoDto {
+  /** 采集尺寸（显示器原生） */
+  width: number
+  height: number
+  /** 编码尺寸；选了降分辨率档位时小于采集尺寸 */
+  encodeWidth: number
+  encodeHeight: number
   fps: number
   bitrate: number
   /** `zero-copy` 或 `cpu-bridge` */
@@ -438,6 +469,7 @@ export interface ShareMediaInfoDto {
   profile: string
   level: string
   driverVersion: string
+  hasAudio: boolean
 }
 
 export type ShareMediaViewerState = 'connecting' | 'watching' | 'failed' | 'closed'
@@ -447,6 +479,7 @@ export interface ShareMediaViewerDto {
   state: ShareMediaViewerState
   framesSent: number
   bytesSent: number
+  audioPacketsSent: number
   bitrateMbps: number
 }
 
@@ -458,6 +491,8 @@ export interface ShareMediaSnapshotDto {
   encodeMs: number
   transferMs: number
   timeouts: number
+  /** 采集链路重建次数（切画质档位 / 分辨率变化后恢复） */
+  rebuilds: number
 }
 
 export interface ShareMediaStatsDto {

@@ -16,13 +16,23 @@ const SECONDS: u64 = 10;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let path = std::env::args().nth(1).unwrap_or_else(|| "capture.h264".into());
+    // 第二个参数可选：`1280x720` 之类的编码尺寸，用来验证 NVENC 内部缩放。
+    let encode_size = std::env::args().nth(2).and_then(|raw| {
+        let (w, h) = raw.split_once('x')?;
+        Some((w.parse::<u32>().ok()?, h.parse::<u32>().ok()?))
+    });
 
-    let config = CaptureConfig::default();
+    let config = CaptureConfig {
+        encode_size,
+        ..CaptureConfig::default()
+    };
     let mut encoder = ScreenEncoder::new(config.clone())?;
     println!(
-        "采集 {}x{}，{}，目标 {}fps / {:.1} Mbps",
+        "采集 {}x{} → 编码 {}x{}，{}，目标 {}fps / {:.1} Mbps",
         encoder.width(),
         encoder.height(),
+        encoder.encode_width(),
+        encoder.encode_height(),
         encoder.path().describe(),
         config.fps,
         config.bitrate as f64 / 1e6

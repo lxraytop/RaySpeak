@@ -47,9 +47,11 @@
 //!
 //! ## 线程与 COM
 //!
-//! [`ScreenEncoder`] 内部持有 D3D11 设备与 NVENC 会话，**不是线程安全的**，
-//! 也不要在多个线程间移动。构造时会自动 `CoInitializeEx(MULTITHREADED)`，
-//! 所以可以直接在采集线程里 `new()`。
+//! [`ScreenEncoder`] 内部持有 D3D11 设备与 NVENC 会话，**只能被一个线程独占使用**：
+//! 它实现了 `Send`（可以在主线程 `new()`、再移动到采集线程），但没有实现 `Sync`
+//! （不能把 `&ScreenEncoder` 交给多个线程并发调用）。内部没有自建线程，也不做任何
+//! 跨线程共享，所以这个约束是安全的。
+//! 构造时会自动 `CoInitializeEx(MULTITHREADED)`，可以直接在采集线程里 `new()`。
 
 #![cfg(windows)]
 
@@ -78,6 +80,12 @@ pub struct CaptureConfig {
     pub bitrate: u32,
     /// 采集哪个输出（显示器）。`None` = 第一个已连接桌面的输出。
     pub output: Option<u32>,
+    /// 编码输出尺寸。`None` = 按采集到的原生尺寸原样编码。
+    ///
+    /// 给值时采集仍然按显示器原生尺寸抓帧，只在 NVENC 内部缩放到这个尺寸
+    /// （不需要额外的缩放纹理，也不会多做一次 CPU 搬运）。**绝不放大**：
+    /// 超过采集尺寸的值会被压回采集尺寸。
+    pub encode_size: Option<(u32, u32)>,
     /// 关键帧间隔（帧数）。
     pub gop_length: u32,
     pub profile: Profile,
@@ -89,6 +97,7 @@ impl Default for CaptureConfig {
             fps: 60,
             bitrate: 8_000_000,
             output: None,
+            encode_size: None,
             gop_length: 60,
             profile: Profile::Main,
         }
@@ -111,11 +120,19 @@ pub struct Frame {
 }
 
 /// 屏幕采集 + 硬件编码的一体化流水线。
+///
+/// **字段顺序就是析构顺序，不能随便改**：编码器会话注册着 `bridge` 的目标纹理，
+/// 必须先销毁编码器（注销纹理）再释放纹理与设备。声明成 `duplicator → bridge →
+/// encoder` 时纹理会先于编码器释放，NVENC 去注销一张已经释放的纹理直接崩
+/// （实测进程退出码 `0xcfffffff`）。热切换画质档位会重建整条链路，所以这条在
+/// 真实使用中一定会走到。
 pub struct ScreenEncoder {
-    duplicator: DesktopDuplicator,
-    bridge: bridge::FrameBridge,
     encoder: NvencEncoder,
+    bridge: bridge::FrameBridge,
+    duplicator: DesktopDuplicator,
     config: CaptureConfig,
+    encode_width: u32,
+    encode_height: u32,
     sps: Option<SpsInfo>,
     frames: AtomicU64,
 }
@@ -148,11 +165,23 @@ impl ScreenEncoder {
             height,
         )?;
 
+        // 编码尺寸：默认等于采集尺寸；给了 encode_size 就压到不超过采集尺寸，
+        // 并对齐到偶数（H.264 要求宽高都是 2 的倍数）。
+        let (encode_width, encode_height) = match config.encode_size {
+            Some((w, h)) => (
+                (w.min(width) & !1).max(16),
+                (h.min(height) & !1).max(16),
+            ),
+            None => (width, height),
+        };
+
         let mut encoder = NvencEncoder::new(
             dst_device.as_raw(),
             EncoderConfig {
-                width,
-                height,
+                width: encode_width,
+                height: encode_height,
+                input_width: width,
+                input_height: height,
                 fps: config.fps,
                 bitrate: config.bitrate,
                 gop_length: config.gop_length,
@@ -166,6 +195,8 @@ impl ScreenEncoder {
             bridge,
             encoder,
             config,
+            encode_width,
+            encode_height,
             sps: None,
             frames: AtomicU64::new(0),
         })
@@ -177,6 +208,15 @@ impl ScreenEncoder {
 
     pub fn height(&self) -> u32 {
         self.duplicator.height
+    }
+
+    /// 编码输出尺寸。配置了 [`CaptureConfig::encode_size`] 时会小于采集尺寸。
+    pub fn encode_width(&self) -> u32 {
+        self.encode_width
+    }
+
+    pub fn encode_height(&self) -> u32 {
+        self.encode_height
     }
 
     pub fn path(&self) -> FramePath {

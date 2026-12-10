@@ -10,17 +10,25 @@
 //! ```
 //!
 //! 采集与编码细节在 [`raycapture`]，这里只负责：会话生命周期、观众管理、
-//! 码率按观众数自适应、以及把状态暴露给前端。
+//! 码率按观众数自适应、画质档位热切换、系统声音、以及把状态暴露给前端。
 //!
 //! ## 分工
 //!
 //! 前端 `host.ts` 仍然负责角色状态机（谁在共享、准入、announce 重播、暂停恢复），
 //! 媒体面通过 `share_media_*` 命令驱动。这样断线重连时不会出现两份状态对不上。
+//!
+//! ## 画质档位为什么能热切换
+//!
+//! 码率走 NVENC 运行时重配；分辨率靠 NVENC **内部缩放**（采集仍然按原生尺寸抓帧，
+//! 只在编码段降尺寸，实测 1920×1200 → 1280×720 输出 SPS 正确、编码还更快）；
+//! 帧率只是采集线程的节流间隔。这三样都不需要动 WebRTC 连接：
+//! 改分辨率时重建编码器，新码流第一个 IDR 自带新的 SPS/PPS，浏览器按带内参数集
+//! 直接切分辨率，观众端无感。
 
 pub mod peer;
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -30,17 +38,24 @@ use tokio::sync::{broadcast, oneshot};
 
 use raycapture::{CaptureConfig, Profile, ScreenEncoder};
 
+use super::audio::AudioSession;
 use super::error;
-use peer::{FramePayload, SharedCounters, Viewer, ViewerState};
+use peer::{AudioPayload, FramePayload, SharedCounters, Viewer, ViewerState};
 
 /// 帧广播缓冲。观众跟不上时丢旧帧而不是阻塞采集线程。
 const FRAME_CHANNEL_CAPACITY: usize = 8;
+/// 音频广播缓冲。20ms 一帧，16 帧 ≈ 320ms。
+const AUDIO_CHANNEL_CAPACITY: usize = 16;
 /// 编码参数（SPS）最多等这么久。桌面完全静止时 DXGI 不出帧。
 const FIRST_FRAME_TIMEOUT: Duration = Duration::from_secs(4);
 /// 默认上行总预算（bps）。多观众时按人数平分。
 const DEFAULT_UPLINK_CAP: u32 = 24_000_000;
 /// 无论几个观众，单路码率不低于这个值，否则文字会糊。
 const MIN_BITRATE: u32 = 2_000_000;
+/// 采集链路重建失败后的重试间隔。
+const REBUILD_RETRY: Duration = Duration::from_millis(600);
+/// 采集链路最多连续重建几次。
+const MAX_REBUILD_ATTEMPTS: u32 = 5;
 
 /// 启动参数。
 #[derive(Debug, Clone, Deserialize)]
@@ -51,9 +66,24 @@ pub struct MediaStartOptions {
     pub bitrate: Option<u32>,
     /// 采集哪个显示器，`None` = 第一个已连接桌面的。
     pub output: Option<u32>,
+    /// 目标短边（像素）。`0` / `None` = 原画，不缩放。
+    pub resolution: Option<u32>,
+    /// 是否带系统声音。
+    pub audio: Option<bool>,
     /// 上行总预算（bps），多观众时按人数平分。
     pub uplink_cap: Option<u32>,
     pub ice_servers: Option<Vec<IceServerInput>>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MediaReconfigureOptions {
+    pub fps: Option<u32>,
+    pub bitrate: Option<u32>,
+    /// 目标短边（像素）。`0` = 原画。
+    pub resolution: Option<u32>,
+    /// 换一块显示器采集。
+    pub output: Option<u32>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -70,8 +100,12 @@ pub struct IceServerInput {
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MediaInfo {
+    /// 采集尺寸（显示器原生尺寸）。
     pub width: u32,
     pub height: u32,
+    /// 编码尺寸。选了降分辨率档位时小于采集尺寸。
+    pub encode_width: u32,
+    pub encode_height: u32,
     pub fps: u32,
     pub bitrate: u32,
     /// `zero-copy` 或 `cpu-bridge`。
@@ -82,6 +116,20 @@ pub struct MediaInfo {
     pub profile: String,
     pub level: String,
     pub driver_version: String,
+    /// 是否带系统声音。
+    pub has_audio: bool,
+}
+
+/// 一个可采集的显示器。
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OutputDto {
+    pub index: u32,
+    pub name: String,
+    pub width: u32,
+    pub height: u32,
+    pub attached_to_desktop: bool,
+    pub adapter_index: u32,
 }
 
 /// 单个观众的报告。
@@ -92,6 +140,7 @@ pub struct ViewerReport {
     pub state: ViewerState,
     pub frames_sent: u64,
     pub bytes_sent: u64,
+    pub audio_packets_sent: u64,
     /// 该观众实际码率（Mbps）。
     pub bitrate_mbps: f64,
 }
@@ -110,19 +159,42 @@ pub struct MediaStats {
     pub uplink_cap: u32,
 }
 
+/// 采集线程当前应该用的参数。改动通过 [`Session::generation`] 通知采集线程。
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CaptureParams {
+    fps: u32,
+    bitrate: u32,
+    /// 目标短边；`0` = 原画。
+    resolution: u32,
+    output: Option<u32>,
+}
+
 struct Session {
-    info: MediaInfo,
+    /// 采集线程重建链路后会改它（分辨率档位变了）。
+    info: Arc<Mutex<MediaInfo>>,
+    /// 新观众建连接时用的 fmtp，同样跟着重建更新。
+    fmtp: Arc<Mutex<String>>,
+    fps: Arc<AtomicU32>,
     frames: broadcast::Sender<FramePayload>,
+    audio: Option<broadcast::Sender<AudioPayload>>,
+    audio_session: Mutex<Option<Arc<AudioSession>>>,
+    audio_stop: Mutex<Option<oneshot::Sender<()>>>,
     stop: Mutex<Option<oneshot::Sender<()>>>,
     counters: Arc<SharedCounters>,
     started: Instant,
     viewers: Mutex<HashMap<String, Arc<Viewer>>>,
     /// 每个观众已发送的字节数快照，用来算单个观众的码率。
     viewer_cursor: Mutex<HashMap<String, (u64, Instant)>>,
-    fmtp: String,
-    fps: u32,
     ice_servers: Vec<rtc::peer_connection::configuration::RTCIceServer>,
-    base_bitrate: u32,
+    params: Arc<Mutex<CaptureParams>>,
+    /// 每次改参数 +1，采集线程看到变化就按需重建编码器。
+    generation: Arc<AtomicU64>,
+    /// 建观众连接全程串行。
+    ///
+    /// announce 周期重播会让同一观众连发两次 hello，两次 `share_media_offer`
+    /// 并发进来时都会通过「已在观看」检查，然后后建的连接把先建的顶掉——
+    /// 观众回的 answer 落到被关闭的旧连接上，ICE 永远连不上（实测复现）。
+    offer_lock: tokio::sync::Mutex<()>,
     uplink_cap: u32,
     /// 采集线程读它决定要不要重配编码器。
     desired_bitrate: Arc<AtomicU32>,
@@ -136,7 +208,8 @@ impl Session {
     fn effective_bitrate(&self) -> u32 {
         let count = self.viewers.lock().unwrap().len().max(1) as u32;
         let share = self.uplink_cap / count;
-        self.base_bitrate.min(share).max(MIN_BITRATE)
+        let base = self.params.lock().unwrap().bitrate;
+        base.min(share).max(MIN_BITRATE)
     }
 
     fn refresh_bitrate(&self) {
@@ -169,17 +242,18 @@ impl Session {
                     state: stats.state.unwrap_or(ViewerState::Connecting),
                     frames_sent: stats.frames_sent,
                     bytes_sent: stats.bytes_sent,
+                    audio_packets_sent: stats.audio_packets_sent,
                     bitrate_mbps,
                 }
             })
             .collect();
         MediaStats {
             running: true,
-            info: Some(self.info.clone()),
+            info: Some(self.info.lock().unwrap().clone()),
             capture: counters,
             viewers,
             effective_bitrate: self.effective_bitrate(),
-            base_bitrate: self.base_bitrate,
+            base_bitrate: self.params.lock().unwrap().bitrate,
             uplink_cap: self.uplink_cap,
         }
     }
@@ -227,7 +301,123 @@ fn level_for(width: u32, height: u32, fps: u32) -> u8 {
     }
 }
 
+/// 目标短边 → 编码尺寸。`resolution == 0` 表示原画。
+///
+/// 规则与前端 `quality.ts` 的 `scaleFor` 一致：短边对齐档位，同时长边不超过档位的
+/// 16:9 宽度，所以 1920×1200 选 1080p 得到 1728×1080 而不是被拉伸的 1920×1080。
+/// 绝不放大。
+fn encode_size_for(resolution: u32, width: u32, height: u32) -> Option<(u32, u32)> {
+    if resolution == 0 || width == 0 || height == 0 {
+        return None;
+    }
+    let short = width.min(height) as f64;
+    let long = width.max(height) as f64;
+    let scale = (resolution as f64 / short)
+        .min(resolution as f64 * 16.0 / 9.0 / long)
+        .min(1.0);
+    if scale >= 1.0 {
+        return None;
+    }
+    let w = ((width as f64 * scale) as u32 & !1).max(16);
+    let h = ((height as f64 * scale) as u32 & !1).max(16);
+    Some((w, h))
+}
+
+/// 某个输出的原生尺寸（用来在建设备前先算出编码尺寸）。
+fn output_size(output: Option<u32>) -> Option<(u32, u32)> {
+    let outputs = raycapture::gpu::list_outputs().ok()?;
+    let picked = match output {
+        Some(index) => outputs.into_iter().find(|item| item.index == index),
+        None => outputs.into_iter().find(|item| item.attached_to_desktop),
+    }?;
+    Some((picked.width, picked.height))
+}
+
+fn capture_config(params: &CaptureParams, encode_size: Option<(u32, u32)>) -> CaptureConfig {
+    CaptureConfig {
+        fps: params.fps,
+        bitrate: params.bitrate,
+        output: params.output,
+        encode_size,
+        gop_length: params.fps,
+        profile: Profile::Main,
+    }
+}
+
+/// 用编码器实例刷新 `MediaInfo` 与 fmtp。返回是否拿到了真实 SPS。
+fn refresh_info(
+    encoder: &ScreenEncoder,
+    params: &CaptureParams,
+    has_audio: bool,
+    info: &Arc<Mutex<MediaInfo>>,
+    fmtp: &Arc<Mutex<String>>,
+) -> bool {
+    let width = encoder.width();
+    let height = encoder.height();
+    let encode_width = encoder.encode_width();
+    let encode_height = encoder.encode_height();
+    let sps = encoder.sps();
+    let (profile_level_id, profile, level) = match sps {
+        Some(sps) => (
+            sps.profile_level_id(),
+            sps.profile_name().to_string(),
+            sps.level_name(),
+        ),
+        None => {
+            let level = level_for(encode_width, encode_height, params.fps);
+            (
+                format!("4d40{level:02x}"),
+                "Main".to_string(),
+                format!("{}.0", level / 10),
+            )
+        }
+    };
+    let path = encoder.path();
+    *fmtp.lock().unwrap() = format!(
+        "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id={profile_level_id}"
+    );
+    *info.lock().unwrap() = MediaInfo {
+        width,
+        height,
+        encode_width,
+        encode_height,
+        fps: params.fps,
+        bitrate: params.bitrate,
+        path: match path {
+            raycapture::FramePath::ZeroCopy => "zero-copy".into(),
+            raycapture::FramePath::CpuBridge => "cpu-bridge".into(),
+        },
+        path_desc: path.describe().to_string(),
+        profile_level_id,
+        profile,
+        level,
+        driver_version: encoder.driver_version(),
+        has_audio,
+    };
+    sps.is_some()
+}
+
 // ---------------- 命令 ----------------
+
+/// 列出可采集的显示器。
+#[tauri::command]
+pub async fn share_media_outputs() -> Result<Vec<OutputDto>, String> {
+    let outputs = tokio::task::spawn_blocking(raycapture::gpu::list_outputs)
+        .await
+        .map_err(|e| error::code("media", "enum-failed", format!("枚举显示器失败：{e}")))?
+        .map_err(|e| error::code("media", "enum-failed", e.to_string()))?;
+    Ok(outputs
+        .into_iter()
+        .map(|item| OutputDto {
+            index: item.index,
+            name: item.name,
+            width: item.width,
+            height: item.height,
+            attached_to_desktop: item.attached_to_desktop,
+            adapter_index: item.adapter_index,
+        })
+        .collect())
+}
 
 #[tauri::command]
 pub async fn share_media_start(
@@ -238,25 +428,36 @@ pub async fn share_media_start(
         fps: None,
         bitrate: None,
         output: None,
+        resolution: None,
+        audio: None,
         uplink_cap: None,
         ice_servers: None,
     });
     stop_session(&state);
 
-    let fps = options.fps.unwrap_or(60).clamp(15, 144);
-    let base_bitrate = options.bitrate.unwrap_or(8_000_000).clamp(1_000_000, 40_000_000);
     let uplink_cap = options
         .uplink_cap
         .unwrap_or(DEFAULT_UPLINK_CAP)
         .clamp(4_000_000, 100_000_000);
-
-    let config = CaptureConfig {
-        fps,
-        bitrate: base_bitrate,
+    let params = CaptureParams {
+        fps: options.fps.unwrap_or(60).clamp(15, 144),
+        bitrate: options
+            .bitrate
+            .unwrap_or(8_000_000)
+            .clamp(1_000_000, 40_000_000),
+        resolution: options.resolution.unwrap_or(0),
         output: options.output,
-        gop_length: fps,
-        profile: Profile::Main,
     };
+
+    let encode_size = output_size(params.output)
+        .and_then(|(w, h)| encode_size_for(params.resolution, w, h));
+    // 编码器起步就用**受上行预算约束**的码率：没有观众时不会触发 refresh_bitrate，
+    // 不夹住的话编码器会按档位码率（比如原画 60fps 的 33 Mbps）一直跑，
+    // 超过本机实测上行（28 Mbps），观众一连上就先吃一波丢包。
+    let initial_bitrate = params.bitrate.min(uplink_cap).max(MIN_BITRATE);
+    let mut encoder_params = params.clone();
+    encoder_params.bitrate = initial_bitrate;
+    let config = capture_config(&encoder_params, encode_size);
 
     // 建链路要跑一会儿（D3D11 设备 + NVENC 会话），放到阻塞线程。
     let mut encoder = tokio::task::spawn_blocking(move || ScreenEncoder::new(config))
@@ -264,24 +465,23 @@ pub async fn share_media_start(
         .map_err(|e| error::code("media", "init-failed", format!("采集线程启动失败：{e}")))?
         .map_err(|e| error::code("media", "init-failed", e.to_string()))?;
 
-    let width = encoder.width();
-    let height = encoder.height();
-    let path = encoder.path();
-    let driver_version = encoder.driver_version();
     state.log(format!(
-        "媒体链路就绪：{width}×{height}，{}，NVENC API {driver_version}",
-        path.describe()
+        "媒体链路就绪：采集 {}×{} → 编码 {}×{}，{}，NVENC API {}",
+        encoder.width(),
+        encoder.height(),
+        encoder.encode_width(),
+        encoder.encode_height(),
+        encoder.path().describe(),
+        encoder.driver_version()
     ));
 
     // 等首帧拿真实 SPS。桌面完全静止时 DXGI 不出帧，这时按分辨率推 level 兜底。
     let mut first = Vec::with_capacity(512 * 1024);
     let deadline = Instant::now() + FIRST_FRAME_TIMEOUT;
-    let mut sps = None;
     let mut first_frame = None;
     while Instant::now() < deadline {
         match encoder.next_frame(50, &mut first) {
             Ok(Some(frame)) => {
-                sps = encoder.sps();
                 first_frame = Some(frame);
                 break;
             }
@@ -292,57 +492,99 @@ pub async fn share_media_start(
         }
     }
 
-    let profile_level_id = match sps {
-        Some(info) => info.profile_level_id(),
-        None => format!("4d40{:02x}", level_for(width, height, fps)),
-    };
-    let (profile, level) = match sps {
-        Some(info) => (info.profile_name().to_string(), info.level_name()),
-        None => ("Main".to_string(), format!("{}.0", level_for(width, height, fps) / 10)),
-    };
-    let fmtp = format!(
-        "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id={profile_level_id}"
-    );
-    if sps.is_none() {
-        state.log("桌面静止未出帧，profile-level-id 按分辨率推算");
-    } else {
-        state.log(format!("SPS：{profile} @ Level {level}，profile-level-id={profile_level_id}"));
+    let info = Arc::new(Mutex::new(MediaInfo {
+        width: encoder.width(),
+        height: encoder.height(),
+        encode_width: encoder.encode_width(),
+        encode_height: encoder.encode_height(),
+        fps: params.fps,
+        bitrate: params.bitrate,
+        path: String::new(),
+        path_desc: String::new(),
+        profile_level_id: String::new(),
+        profile: String::new(),
+        level: String::new(),
+        driver_version: encoder.driver_version(),
+        has_audio: false,
+    }));
+    let fmtp = Arc::new(Mutex::new(String::new()));
+    let has_sps = refresh_info(&encoder, &params, false, &info, &fmtp);
+    {
+        let snapshot = info.lock().unwrap().clone();
+        if has_sps {
+            state.log(format!(
+                "SPS：{} @ Level {}，profile-level-id={}",
+                snapshot.profile, snapshot.level, snapshot.profile_level_id
+            ));
+        } else {
+            state.log("桌面静止未出帧，profile-level-id 按分辨率推算");
+        }
     }
-
-    let info = MediaInfo {
-        width,
-        height,
-        fps,
-        bitrate: base_bitrate,
-        path: match path {
-            raycapture::FramePath::ZeroCopy => "zero-copy".into(),
-            raycapture::FramePath::CpuBridge => "cpu-bridge".into(),
-        },
-        path_desc: path.describe().to_string(),
-        profile_level_id,
-        profile,
-        level,
-        driver_version,
-    };
 
     let (frames, _) = broadcast::channel::<FramePayload>(FRAME_CHANNEL_CAPACITY);
     let (stop_tx, stop_rx) = oneshot::channel();
     let counters = Arc::new(SharedCounters::default());
-    let desired_bitrate = Arc::new(AtomicU32::new(base_bitrate));
+    let desired_bitrate = Arc::new(AtomicU32::new(initial_bitrate));
     let paused = Arc::new(AtomicBool::new(false));
     let keyframe = Arc::new(AtomicBool::new(false));
+    let fps = Arc::new(AtomicU32::new(params.fps));
+    let generation = Arc::new(AtomicU64::new(0));
+    let shared_params = Arc::new(Mutex::new(params.clone()));
 
-    spawn_capture(
-        encoder,
-        frames.clone(),
-        stop_rx,
-        Arc::clone(&counters),
-        Arc::clone(&desired_bitrate),
-        Arc::clone(&paused),
-        Arc::clone(&keyframe),
-        fps,
-        first_frame.map(|_| first),
-    );
+    // 系统声音：失败就降级成纯画面，不能因为音频起不来而整个共享失败。
+    let mut audio_tx = None;
+    let mut audio_session = None;
+    let mut audio_stop = None;
+    if options.audio.unwrap_or(false) {
+        match AudioSession::start().await {
+            Ok(session) => {
+                let session = Arc::new(session);
+                let (tx, _) = broadcast::channel::<AudioPayload>(AUDIO_CHANNEL_CAPACITY);
+                let (stop, stop_rx) = oneshot::channel();
+                spawn_audio(
+                    Arc::clone(&session),
+                    tx.clone(),
+                    stop_rx,
+                    Arc::clone(&paused),
+                );
+                audio_tx = Some(tx);
+                audio_session = Some(session);
+                audio_stop = Some(stop);
+                info.lock().unwrap().has_audio = true;
+                state.log("系统声音已接入（WASAPI 进程回环 + Opus）");
+            }
+            Err(e) => {
+                state.log(format!("系统声音不可用，本次共享只有画面：{e}"));
+            }
+        }
+    }
+
+    let logger = {
+        let app = state.app.clone();
+        Arc::new(move |line: String| {
+            if let Some(share) = app.try_state::<Arc<super::ShareManager>>() {
+                share.log(line);
+            }
+        }) as Arc<dyn Fn(String) + Send + Sync>
+    };
+
+    spawn_capture(CaptureContext {
+        encoder: Some(encoder),
+        params,
+        shared_params: Arc::clone(&shared_params),
+        generation: Arc::clone(&generation),
+        info: Arc::clone(&info),
+        fmtp: Arc::clone(&fmtp),
+        fps: Arc::clone(&fps),
+        frames: frames.clone(),
+        stop: stop_rx,
+        counters: Arc::clone(&counters),
+        desired_bitrate: Arc::clone(&desired_bitrate),
+        paused: Arc::clone(&paused),
+        keyframe: Arc::clone(&keyframe),
+        first_frame: first_frame.map(|_| first),
+        log: logger,
+    });
 
     let ice_servers = options
         .ice_servers
@@ -357,17 +599,22 @@ pub async fn share_media_start(
         .collect();
 
     let session = Arc::new(Session {
-        info: info.clone(),
+        info: Arc::clone(&info),
+        fmtp,
+        fps,
         frames,
+        audio: audio_tx,
+        audio_session: Mutex::new(audio_session),
+        audio_stop: Mutex::new(audio_stop),
         stop: Mutex::new(Some(stop_tx)),
         counters,
         started: Instant::now(),
         viewers: Mutex::new(HashMap::new()),
         viewer_cursor: Mutex::new(HashMap::new()),
-        fmtp,
-        fps,
         ice_servers,
-        base_bitrate,
+        params: shared_params,
+        generation,
+        offer_lock: tokio::sync::Mutex::new(()),
         uplink_cap,
         desired_bitrate,
         paused,
@@ -376,12 +623,58 @@ pub async fn share_media_start(
     });
 
     *state.session.lock().unwrap() = Some(session);
-    Ok(info)
+    let snapshot = info.lock().unwrap().clone();
+    Ok(snapshot)
 }
 
 #[tauri::command]
 pub fn share_media_stop(state: State<'_, Arc<MediaHost>>) {
     stop_session(&state);
+}
+
+/// 共享中改画质：码率、帧率、分辨率档位都能立刻生效，观众不用重新连接。
+#[tauri::command]
+pub fn share_media_reconfigure(
+    state: State<'_, Arc<MediaHost>>,
+    options: MediaReconfigureOptions,
+) -> Result<MediaInfo, String> {
+    let session = state
+        .session()
+        .ok_or_else(|| error::code("media", "not-running", "媒体链路未启动"))?;
+    {
+        let mut params = session.params.lock().unwrap();
+        if let Some(fps) = options.fps {
+            params.fps = fps.clamp(15, 144);
+        }
+        if let Some(resolution) = options.resolution {
+            params.resolution = resolution;
+        }
+        if let Some(output) = options.output {
+            params.output = Some(output);
+        }
+        if let Some(bitrate) = options.bitrate {
+            params.bitrate = bitrate.clamp(1_000_000, 40_000_000);
+        }
+    }
+    // 码率立刻生效；帧率与分辨率由采集线程看到 generation 变化后处理。
+    session.refresh_bitrate();
+    session.keyframe.store(true, Ordering::Relaxed);
+    session.generation.fetch_add(1, Ordering::Relaxed);
+    let info = session.info.lock().unwrap().clone();
+    // 先把要写进日志的值取出来再 format：`session.params.lock().unwrap().fps` 这类
+    // 临时守卫会活到整条语句结束，如果同一个 format! 里还调 `effective_bitrate()`
+    //（它内部又要锁 params），std Mutex 不可重入 → 主线程自死锁，采集线程随后卡在
+    // 同一把锁上，整条媒体链路停摆（实测复现：reconfigure 后所有命令都不再返回）。
+    let fps = session.params.lock().unwrap().fps;
+    let bitrate = session.effective_bitrate();
+    state.log(format!(
+        "画质调整：编码 {}×{} @ {}fps，单路 {:.1} Mbps",
+        info.encode_width,
+        info.encode_height,
+        fps,
+        bitrate as f64 / 1e6
+    ));
+    Ok(info)
 }
 
 #[tauri::command]
@@ -392,6 +685,10 @@ pub async fn share_media_offer(
     let session = state
         .session()
         .ok_or_else(|| error::code("media", "not-running", "媒体链路未启动"))?;
+
+    // 建连接全程串行：并发进来的第二个 hello 必须等第一个落定，
+    // 否则两边都会通过「已在观看」检查，后建的把先建的顶掉。
+    let _guard = session.offer_lock.lock().await;
 
     // 重复请求观看不能重建连接：announce 重播、观众重连探测都会让同一观众连发两次
     // hello。重建会把上一轮已经到达的 answer 丢在被关闭的旧连接上，
@@ -426,11 +723,12 @@ pub async fn share_media_offer(
     };
 
     let options = peer::PeerOptions {
-        fmtp: session.fmtp.clone(),
-        fps: session.fps,
+        fmtp: session.fmtp.lock().unwrap().clone(),
+        fps: Arc::clone(&session.fps),
         ice_servers: session.ice_servers.clone(),
         viewer_id: viewer.clone(),
         stream_id: session.stream_id.clone(),
+        audio: session.audio.as_ref().map(|tx| tx.subscribe()),
     };
     let receiver = session.frames.subscribe();
     let (handle, sdp) = peer::create_viewer(options, receiver, on_state).await?;
@@ -523,9 +821,10 @@ pub fn share_media_set_bitrate(state: State<'_, Arc<MediaHost>>, bitrate: u32) -
         .ok_or_else(|| error::code("media", "not-running", "媒体链路未启动"))?;
     let bitrate = bitrate.clamp(1_000_000, 40_000_000);
     // 改的是「单个观众的目标码率」；实际值还要受上行总预算约束。
-    let effective = bitrate.min(session.uplink_cap).max(MIN_BITRATE);
-    session.desired_bitrate.store(effective, Ordering::Relaxed);
+    session.params.lock().unwrap().bitrate = bitrate;
+    session.refresh_bitrate();
     session.keyframe.store(true, Ordering::Relaxed);
+    let effective = session.desired_bitrate.load(Ordering::Relaxed);
     state.log(format!("码率调整为 {:.1} Mbps", effective as f64 / 1e6));
     Ok(())
 }
@@ -552,106 +851,300 @@ fn stop_session(host: &Arc<MediaHost>) {
     if let Some(stop) = session.stop.lock().unwrap().take() {
         let _ = stop.send(());
     }
+    if let Some(stop) = session.audio_stop.lock().unwrap().take() {
+        let _ = stop.send(());
+    }
     for (_, viewer) in session.viewers.lock().unwrap().drain() {
         viewer.close();
+    }
+    // 音频会话的线程要 join，放到异步任务里收尾，别阻塞命令返回。
+    if let Some(audio) = session.audio_session.lock().unwrap().take() {
+        tauri::async_runtime::spawn(async move { audio.stop().await });
     }
     host.log("媒体链路已停止");
 }
 
-/// 采集线程：DXGI 抓帧 → NVENC 编码 → 广播给所有观众。
-#[allow(clippy::too_many_arguments)]
-fn spawn_capture(
-    mut encoder: ScreenEncoder,
+/// 采集线程的上下文。
+struct CaptureContext {
+    /// 重建链路时先置 `None` 把旧的复制器与编码器会话释放掉。
+    encoder: Option<ScreenEncoder>,
+    params: CaptureParams,
+    shared_params: Arc<Mutex<CaptureParams>>,
+    generation: Arc<AtomicU64>,
+    info: Arc<Mutex<MediaInfo>>,
+    fmtp: Arc<Mutex<String>>,
+    fps: Arc<AtomicU32>,
     frames: broadcast::Sender<FramePayload>,
-    mut stop: oneshot::Receiver<()>,
+    stop: oneshot::Receiver<()>,
     counters: Arc<SharedCounters>,
     desired_bitrate: Arc<AtomicU32>,
     paused: Arc<AtomicBool>,
     keyframe: Arc<AtomicBool>,
-    fps: u32,
     first_frame: Option<Vec<u8>>,
+    log: Arc<dyn Fn(String) + Send + Sync>,
+}
+
+/// 广播一帧并累加计数。
+fn publish_frame(
+    frames: &broadcast::Sender<FramePayload>,
+    counters: &SharedCounters,
+    data: Vec<u8>,
+    is_keyframe: bool,
+    index: &mut u64,
 ) {
+    if data.is_empty() {
+        return;
+    }
+    counters.frames.fetch_add(1, Ordering::Relaxed);
+    counters
+        .bytes
+        .fetch_add(data.len() as u64, Ordering::Relaxed);
+    if is_keyframe {
+        counters.keyframes.fetch_add(1, Ordering::Relaxed);
+    }
+    // 没有观众时也要编码吗？不需要——broadcast 没有订阅者时 send 直接丢弃，
+    // 但编码器已经在 next_frame 里跑过了，这里不做额外判断。
+    let _ = frames.send(FramePayload {
+        data: bytes::Bytes::from(data),
+        is_keyframe,
+        index: *index,
+    });
+    *index += 1;
+}
+
+/// 采集线程：DXGI 抓帧 → NVENC 编码 → 广播给所有观众。
+fn spawn_capture(mut ctx: CaptureContext) {
     std::thread::spawn(move || {
-        let frame_interval = Duration::from_micros(1_000_000 / fps.max(1) as u64);
-        let mut next = Instant::now();
-        let mut applied_bitrate = desired_bitrate.load(Ordering::Relaxed);
         let mut index = 0u64;
+        let mut applied_generation = ctx.generation.load(Ordering::Relaxed);
+        let mut applied_bitrate = ctx.desired_bitrate.load(Ordering::Relaxed);
+        let mut failures = 0u32;
+        let mut next = Instant::now();
+        // 重建后要等第一帧出来才有真实 SPS：先按分辨率推算，出了帧再刷新一次。
+        let mut pending_refresh = false;
 
-        let mut publish = |data: Vec<u8>, is_keyframe: bool, counters: &SharedCounters| {
-            if data.is_empty() {
-                return;
-            }
-            counters.frames.fetch_add(1, Ordering::Relaxed);
-            counters
-                .bytes
-                .fetch_add(data.len() as u64, Ordering::Relaxed);
-            if is_keyframe {
-                counters.keyframes.fetch_add(1, Ordering::Relaxed);
-            }
-            let payload = FramePayload {
-                data: bytes::Bytes::from(data),
-                is_keyframe,
-                index,
-            };
-            index += 1;
-            // 没有观众时也要编码吗？不需要——直接丢弃，编码器也不跑。
-            let _ = frames.send(payload);
-        };
-
-        if let Some(data) = first_frame {
+        if let Some(data) = ctx.first_frame.take() {
             let key = raycapture::is_keyframe(&data);
-            publish(data, key, &counters);
+            publish_frame(&ctx.frames, &ctx.counters, data, key, &mut index);
         }
 
         loop {
-            if stop.try_recv().is_ok() {
+            if ctx.stop.try_recv().is_ok() {
                 break;
             }
-            if paused.load(Ordering::Relaxed) {
+            if ctx.paused.load(Ordering::Relaxed) {
                 std::thread::sleep(Duration::from_millis(30));
                 next = Instant::now();
                 continue;
             }
 
-            let want = desired_bitrate.load(Ordering::Relaxed);
+            // 画质档位变了：帧率或分辨率要重建编码器，码率走运行时重配。
+            let generation = ctx.generation.load(Ordering::Relaxed);
+            if generation != applied_generation {
+                applied_generation = generation;
+                let wanted = ctx.shared_params.lock().unwrap().clone();
+                if wanted.fps != ctx.params.fps
+                    || wanted.resolution != ctx.params.resolution
+                    || wanted.output != ctx.params.output
+                {
+                    match rebuild_encoder(&mut ctx, &wanted) {
+                        Ok(()) => {
+                            ctx.counters.rebuilds.fetch_add(1, Ordering::Relaxed);
+                            failures = 0;
+                            pending_refresh = true;
+                        }
+                        Err(e) => {
+                            (ctx.log)(format!("重建编码器失败：{e}"));
+                            break;
+                        }
+                    }
+                }
+                ctx.params = wanted;
+                ctx.fps.store(ctx.params.fps, Ordering::Relaxed);
+                applied_bitrate = 0; // 强制下一轮按新码率重配
+            }
+
+            let want = ctx.desired_bitrate.load(Ordering::Relaxed);
             if want != applied_bitrate {
-                if encoder.set_bitrate(want).is_ok() {
-                    applied_bitrate = want;
+                if let Some(encoder) = ctx.encoder.as_mut() {
+                    if encoder.set_bitrate(want).is_ok() {
+                        applied_bitrate = want;
+                    }
                 }
             }
-            if keyframe.swap(false, Ordering::Relaxed) {
-                let _ = encoder.force_keyframe();
+            if ctx.keyframe.swap(false, Ordering::Relaxed) {
+                if let Some(encoder) = ctx.encoder.as_mut() {
+                    let _ = encoder.force_keyframe();
+                }
             }
 
             let mut buf = Vec::with_capacity(256 * 1024);
-            match encoder.next_frame(16, &mut buf) {
+            let result = match ctx.encoder.as_mut() {
+                Some(encoder) => encoder.next_frame(16, &mut buf),
+                None => break,
+            };
+            match result {
                 Ok(Some(frame)) => {
-                    counters
+                    ctx.counters
                         .encode_us
                         .store((frame.encode_ms * 1000.0) as u64, Ordering::Relaxed);
-                    counters
+                    ctx.counters
                         .transfer_us
                         .store((frame.transfer_ms * 1000.0) as u64, Ordering::Relaxed);
-                    counters.bitrate.store(applied_bitrate, Ordering::Relaxed);
-                    publish(buf, frame.is_keyframe, &counters);
+                    ctx.counters.bitrate.store(applied_bitrate, Ordering::Relaxed);
+
+                    if pending_refresh {
+                        pending_refresh = false;
+                        if let Some(encoder) = ctx.encoder.as_ref() {
+                            let has_audio = ctx.info.lock().unwrap().has_audio;
+                            let has_sps =
+                                refresh_info(encoder, &ctx.params, has_audio, &ctx.info, &ctx.fmtp);
+                            let info = ctx.info.lock().unwrap().clone();
+                            (ctx.log)(format!(
+                                "重建完成：{}×{} @ {}fps，{}@{}（{}）",
+                                info.encode_width,
+                                info.encode_height,
+                                ctx.params.fps,
+                                info.profile,
+                                info.level,
+                                if has_sps { "真实 SPS" } else { "按分辨率推算" }
+                            ));
+                        }
+                    }
+
+                    publish_frame(
+                        &ctx.frames,
+                        &ctx.counters,
+                        buf,
+                        frame.is_keyframe,
+                        &mut index,
+                    );
 
                     // DXGI 按显示器刷新率交付（165Hz 屏会给 165fps），必须自己节流。
-                    next += frame_interval;
+                    let interval = Duration::from_micros(1_000_000 / ctx.params.fps.max(1) as u64);
+                    next += interval;
                     let now = Instant::now();
                     if next > now {
                         std::thread::sleep(next - now);
                     } else {
-                        next = now;
+                        next = now; // 落后太多就重新对齐，不要追赶
                     }
                 }
                 Ok(None) => {
-                    counters.timeouts.fetch_add(1, Ordering::Relaxed);
+                    ctx.counters.timeouts.fetch_add(1, Ordering::Relaxed);
                 }
                 Err(raycapture::CaptureError::AccessLost(_)) => {
-                    // 改了分辨率 / 切换显示器 / 锁屏：整个链路都要重建。
+                    // 改了显示器分辨率 / 切换显示器 / 锁屏：丢掉整条链路重建。
+                    (ctx.log)("桌面复制会话失效（改分辨率 / 锁屏 / 换显示器），尝试重建".into());
+                    if failures >= MAX_REBUILD_ATTEMPTS {
+                        (ctx.log)("连续重建失败，媒体链路停止".into());
+                        break;
+                    }
+                    failures += 1;
+                    std::thread::sleep(REBUILD_RETRY);
+                    let wanted = ctx.shared_params.lock().unwrap().clone();
+                    match rebuild_encoder(&mut ctx, &wanted) {
+                        Ok(()) => {
+                            ctx.counters.rebuilds.fetch_add(1, Ordering::Relaxed);
+                            ctx.params = wanted;
+                            ctx.fps.store(ctx.params.fps, Ordering::Relaxed);
+                            applied_bitrate = 0;
+                            pending_refresh = true;
+                        }
+                        Err(e) => {
+                            (ctx.log)(format!("重建失败：{e}"));
+                        }
+                    }
+                }
+                Err(e) => {
+                    (ctx.log)(format!("采集出错，媒体链路停止：{e}"));
                     break;
                 }
-                Err(_) => break,
+            }
+        }
+    });
+}
+
+/// 丢掉旧编码器、按新参数重建。
+///
+/// 必须先释放旧的：同一个输出上不能同时存在两个桌面复制会话。
+/// 重建后第一帧就是带新 SPS/PPS 的 IDR，观众按带内参数集直接切分辨率。
+fn rebuild_encoder(ctx: &mut CaptureContext, params: &CaptureParams) -> Result<(), String> {
+    let size = output_size(params.output)
+        .and_then(|(w, h)| encode_size_for(params.resolution, w, h));
+    let config = capture_config(params, size);
+    let has_audio = ctx.info.lock().unwrap().has_audio;
+
+    ctx.encoder = None;
+    let encoder = ScreenEncoder::new(config).map_err(|e| e.to_string())?;
+    ctx.encoder = Some(encoder);
+
+    // 先按新尺寸刷新一次（此时还没有 SPS，profile-level-id 按分辨率推算），
+    // 真正出帧后采集线程会再刷一次。
+    if let Some(encoder) = ctx.encoder.as_ref() {
+        refresh_info(encoder, params, has_audio, &ctx.info, &ctx.fmtp);
+    }
+    Ok(())
+}
+
+/// 音频线程：WASAPI 回环 → Opus → 广播。
+fn spawn_audio(
+    session: Arc<AudioSession>,
+    tx: broadcast::Sender<AudioPayload>,
+    mut stop: oneshot::Receiver<()>,
+    paused: Arc<AtomicBool>,
+) {
+    use audiopus::coder::Encoder as OpusEncoder;
+    use audiopus::{Application, Bitrate, Channels, SampleRate};
+
+    std::thread::spawn(move || {
+        let channels = session.info().channels as usize;
+        let frame_samples = (peer::AUDIO_CLOCK_RATE as usize / 1000) * peer::AUDIO_FRAME_MS as usize;
+        let chunk_len = frame_samples * channels;
+
+        let mut encoder = match OpusEncoder::new(SampleRate::Hz48000, Channels::Stereo, Application::Audio) {
+            Ok(encoder) => encoder,
+            Err(e) => {
+                eprintln!("创建 Opus 编码器失败：{e}");
+                return;
+            }
+        };
+        // 音乐为主（游戏、播放器），给 128 kbps；开带内 FEC，观众丢包时听感更稳。
+        let _ = encoder.set_bitrate(Bitrate::BitsPerSecond(128_000));
+        let _ = encoder.set_inband_fec(true);
+        let _ = encoder.set_packet_loss_perc(5);
+
+        let mut pending: Vec<f32> = Vec::with_capacity(chunk_len * 4);
+        let mut out = vec![0u8; 4000];
+        loop {
+            if stop.try_recv().is_ok() {
+                break;
+            }
+            if paused.load(Ordering::Relaxed) {
+                // 暂停时丢掉积压，恢复后不会补发一大段旧声音。
+                pending.clear();
+                let _ = session.read_interleaved(frame_samples * 8);
+                std::thread::sleep(Duration::from_millis(20));
+                continue;
+            }
+            let samples = session.read_interleaved(frame_samples * 4);
+            if samples.is_empty() {
+                // 环形缓冲空了：WASAPI 还没交付新数据，稍等一下再来。
+                std::thread::sleep(Duration::from_millis(5));
+                continue;
+            }
+            pending.extend_from_slice(&samples);
+            while pending.len() >= chunk_len {
+                let chunk: Vec<f32> = pending.drain(..chunk_len).collect();
+                match encoder.encode_float(&chunk, &mut out) {
+                    Ok(size) if size > 0 => {
+                        let _ = tx.send(AudioPayload {
+                            data: bytes::Bytes::copy_from_slice(&out[..size]),
+                        });
+                    }
+                    Ok(_) => {}
+                    Err(_) => break,
+                }
             }
         }
     });

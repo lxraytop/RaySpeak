@@ -8,28 +8,37 @@ import {
   SHARE_RESOLUTIONS,
   screenBitrate,
 } from '../../share/quality'
-import type { ShareQuality } from '../../share/types'
+import type { ShareCaptureSource, ShareQuality } from '../../share/types'
 
 type Tab = 'picture' | 'sound'
 
 /**
  * 分享设置（Piik 的 SharingSettings）。
  *
- * 画面：三档预设 + 细调（分辨率/帧率/码率/优先策略）。共享中改帧率与码率是热更新，
- * 改分辨率会重开一次采集——界面直接说明这一点，避免用户以为设置没生效。
+ * 画面：三档预设 + 细调（显示器/分辨率/帧率/码率/优先策略）。共享中改任何一项都是
+ * 热更新：码率走 NVENC 运行时重配，分辨率靠 NVENC 内部缩放，帧率只是采集线程的节流
+ * 间隔；换显示器会重建采集与编码器，观众按带内 SPS 自动跟上，不需要重连。
  * 声音：系统声音开关（进程回环，排除 RaySpeak 自身）。
  */
 export function ShareSettings({
   quality,
   degradation,
+  sources,
+  output,
   disabled,
   onChange,
+  onChangeOutput,
   onChangeDegradation,
 }: {
   quality: ShareQuality
   degradation: 'balanced' | 'resolution' | 'framerate'
+  /** 可采集的显示器（DXGI 输出） */
+  sources: ShareCaptureSource[]
+  /** 当前选中的显示器 id（`output:<序号>`） */
+  output?: string
   disabled: boolean
   onChange: (quality: ShareQuality) => void
+  onChangeOutput: (index: number) => void
   onChangeDegradation: (mode: 'balanced' | 'resolution' | 'framerate') => void
 }) {
   const [tab, setTab] = useState<Tab>('picture')
@@ -69,6 +78,24 @@ export function ShareSettings({
             ))}
           </div>
 
+          {sources.length > 1 && (
+            <label className="share-field">
+              <span>显示器</span>
+              <select
+                value={output ?? sources[0]?.id ?? ''}
+                disabled={disabled}
+                onChange={(event) =>
+                  onChangeOutput(Number(event.target.value.replace('output:', '')))
+                }
+              >
+                {sources.map((item) => (
+                  <option key={item.id} value={item.id}>
+                    {item.name}（{item.width}×{item.height}）
+                  </option>
+                ))}
+              </select>
+            </label>
+          )}
           <label className="share-field">
             <span>分辨率</span>
             <select
@@ -132,8 +159,8 @@ export function ShareSettings({
             </select>
           </label>
           <p className="share-settings-hint">
-            采集始终按屏幕原生尺寸与刷新率抓帧，降分辨率与降帧率都在发送端完成，
-            所以共享中改任何一项都即时生效，不会重新弹选择器。
+            采集始终按显示器原生尺寸抓帧，降分辨率由 NVENC 在编码段完成，降帧率由采集线程
+            节流——所以共享中改任何一项都即时生效，观众不用重新连接。
           </p>
         </div>
       ) : (
@@ -152,7 +179,8 @@ export function ShareSettings({
             </span>
           </label>
           <p className="share-settings-hint">
-            声音失败不会中断画面。开始共享后再打开此开关会重启一次声音采集。
+            声音失败不会中断画面。音频轨在建立连接时就定了，共享中切换这个开关需要重新
+            开始共享才生效。
           </p>
         </div>
       )}

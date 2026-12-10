@@ -255,20 +255,34 @@ class ShareClient {
   // ---------- 来源 ----------
 
   /**
-   * 采集来源由 WebView2 原生选择器提供（`getDisplayMedia`），
-   * 不再由 Rust 枚举 —— 所以这里没有可刷新的列表。
+   * 采集来源是 **DXGI 显示器输出**（Rust 侧枚举）。粒度就是显示器，没有「选窗口」。
    */
   async refreshSources(): Promise<ShareCaptureSource[]> {
     await this.init()
-    this.set({ sources: [] })
-    return []
+    if (!isTauri) {
+      this.set({ sources: [] })
+      return []
+    }
+    const outputs = await protocol.shareMediaOutputs().catch(() => [])
+    const sources: ShareCaptureSource[] = outputs
+      .filter((item) => item.attachedToDesktop)
+      .map((item, order) => ({
+        id: `output:${item.index}`,
+        name: item.name || `显示器 ${order + 1}`,
+        kind: 'monitor' as const,
+        width: item.width,
+        height: item.height,
+        primary: order === 0,
+      }))
+    this.set({ sources })
+    return sources
   }
 
   // ---------- 共享者 ----------
 
   async startShare(
     quality: ShareQuality,
-    options: StartShareOptions & { pin?: string } = {},
+    options: StartShareOptions & { pin?: string; output?: number } = {},
   ): Promise<ShareFailure | null> {
     if (this.state.host.phase === 'live' || this.state.host.phase === 'starting') return null
     const pin = (options.pin ?? '').trim()
@@ -281,8 +295,9 @@ class ShareClient {
     return this.host.start(next, options)
   }
 
-  async switchSource(audioOnly = false) {
-    return this.host.switchSource({ audioOnly })
+  /** 共享中换显示器（`output` 为 DXGI 输出序号）。 */
+  async switchSource(output?: number) {
+    return this.host.switchSource({ output })
   }
 
   pauseShare() {
