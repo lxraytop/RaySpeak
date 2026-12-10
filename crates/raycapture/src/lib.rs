@@ -1,0 +1,252 @@
+//! # raycapture
+//!
+//! Windows 屏幕采集 + NVENC 硬件 H.264 编码，输出 Annex-B 码流。
+//!
+//! 一行代码拿到一帧：
+//!
+//! ```no_run
+//! use raycapture::{CaptureConfig, ScreenEncoder};
+//!
+//! let mut encoder = ScreenEncoder::new(CaptureConfig::default())?;
+//! println!("采集 {}x{}，路径：{}", encoder.width(), encoder.height(), encoder.path().describe());
+//!
+//! let mut buf = Vec::with_capacity(256 * 1024);
+//! loop {
+//!     // 超时返回 Ok(None)：DXGI 是变化驱动的，桌面静止时本来就没有新帧。
+//!     if let Some(frame) = encoder.next_frame(16, &mut buf)? {
+//!         println!("{} 字节，关键帧={}，编码 {:.2}ms", frame.bytes, frame.is_keyframe, frame.encode_ms);
+//!         buf.clear();
+//!     }
+//! }
+//! # Ok::<(), raycapture::CaptureError>(())
+//! ```
+//!
+//! ## 整条链路
+//!
+//! ```text
+//! DXGI Desktop Duplication → D3D11 纹理 → [中转] → NVENC 硬编 → H.264 Annex-B
+//! ```
+//!
+//! `[中转]` 有两条路径，运行时自动选择（见 [`bridge::FramePath`]）：
+//!
+//! - 采集与编码在同一张 GPU 上 → 显存内 `CopyResource`，零 CPU 参与；
+//! - 跨适配器（笔记本常见：桌面挂 Intel 核显，NVENC 只认 NVIDIA 独显）→
+//!   一次 CPU 往返，1920×1200 实测 1.64 ms/帧。
+//!
+//! ## 实测性能（i7-13650H + RTX 3060，1920×1200）
+//!
+//! | 环节 | 耗时 |
+//! |---|---|
+//! | DXGI 采集 | 变化驱动，动画负载下可达 165fps |
+//! | CPU 中转（跨适配器） | 1.64 ms |
+//! | NVENC 硬编 | 4.45 ms |
+//! | **合计** | **约 6.1 ms/帧，60fps 预算 16.6 ms，余量 2.7 倍** |
+//!
+//! 对照：openh264 CPU 软编同一分辨率是 58.86 ms/帧（只有 14.7fps），
+//! 这就是必须上硬编的量化理由。
+//!
+//! ## 线程与 COM
+//!
+//! [`ScreenEncoder`] 内部持有 D3D11 设备与 NVENC 会话，**不是线程安全的**，
+//! 也不要在多个线程间移动。构造时会自动 `CoInitializeEx(MULTITHREADED)`，
+//! 所以可以直接在采集线程里 `new()`。
+
+#![cfg(windows)]
+
+pub mod bridge;
+pub mod capture;
+pub mod error;
+pub mod gpu;
+pub mod h264;
+pub mod nvenc;
+
+pub use bridge::FramePath;
+pub use capture::{DesktopDuplicator, FrameInfo};
+pub use error::{CaptureError, Result};
+pub use gpu::{AdapterInfo, OutputInfo, Topology};
+pub use h264::{find_sps, is_keyframe, parse_sps, split_frames, split_nals, SpsInfo};
+pub use nvenc::{Capabilities, EncodedFrame, EncoderConfig, NvencEncoder, Profile};
+
+use std::sync::atomic::{AtomicU64, Ordering};
+
+/// 采集 + 编码的配置。
+#[derive(Debug, Clone)]
+pub struct CaptureConfig {
+    /// 目标帧率。采集按显示器刷新率交付，由调用方节流到这个值。
+    pub fps: u32,
+    /// 目标码率（bps）。
+    pub bitrate: u32,
+    /// 采集哪个输出（显示器）。`None` = 第一个已连接桌面的输出。
+    pub output: Option<u32>,
+    /// 关键帧间隔（帧数）。
+    pub gop_length: u32,
+    pub profile: Profile,
+}
+
+impl Default for CaptureConfig {
+    fn default() -> Self {
+        CaptureConfig {
+            fps: 60,
+            bitrate: 8_000_000,
+            output: None,
+            gop_length: 60,
+            profile: Profile::Main,
+        }
+    }
+}
+
+/// 一帧的结果。
+#[derive(Debug, Clone, Copy)]
+pub struct Frame {
+    pub is_keyframe: bool,
+    pub bytes: usize,
+    /// 编码耗时（毫秒）。
+    pub encode_ms: f64,
+    /// 中转耗时（毫秒）。零拷贝路径接近 0。
+    pub transfer_ms: f64,
+    /// DXGI 报告的累积帧数。大于 1 说明中间有帧被合并。
+    pub accumulated_frames: u32,
+    /// 累计已编码帧数。
+    pub index: u64,
+}
+
+/// 屏幕采集 + 硬件编码的一体化流水线。
+pub struct ScreenEncoder {
+    duplicator: DesktopDuplicator,
+    bridge: bridge::FrameBridge,
+    encoder: NvencEncoder,
+    config: CaptureConfig,
+    sps: Option<SpsInfo>,
+    frames: AtomicU64,
+}
+
+impl ScreenEncoder {
+    /// 建立整条链路：探测拓扑 → 建两个 D3D11 设备 → 复制输出 → 开 NVENC 会话。
+    pub fn new(config: CaptureConfig) -> Result<Self> {
+        unsafe {
+            use windows::Win32::System::Com::{CoInitializeEx, COINIT_MULTITHREADED};
+            // 采集线程必须初始化 COM，DXGI 依赖它。
+            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        }
+
+        let topology = Topology::detect(config.output)?;
+        let (src_device, src_ctx) = capture::create_device(&topology.capture_adapter)?;
+        let (dst_device, dst_ctx) = capture::create_device(&topology.encode_adapter)?;
+
+        // DuplicateOutput 只能复制**同一个适配器**上的输出，用 NVIDIA 设备去复制
+        // Intel 的输出会返回 E_INVALIDARG。
+        let duplicator = DesktopDuplicator::from_parts(src_device, src_ctx, &topology)?;
+        let width = duplicator.width;
+        let height = duplicator.height;
+
+        let bridge = bridge::FrameBridge::new(
+            topology.same_adapter,
+            duplicator.context().clone(),
+            &dst_device,
+            dst_ctx,
+            width,
+            height,
+        )?;
+
+        let mut encoder = NvencEncoder::new(
+            dst_device.as_raw(),
+            EncoderConfig {
+                width,
+                height,
+                fps: config.fps,
+                bitrate: config.bitrate,
+                gop_length: config.gop_length,
+                profile: config.profile,
+            },
+        )?;
+        encoder.register_texture(bridge.target().as_raw())?;
+
+        Ok(ScreenEncoder {
+            duplicator,
+            bridge,
+            encoder,
+            config,
+            sps: None,
+            frames: AtomicU64::new(0),
+        })
+    }
+
+    pub fn width(&self) -> u32 {
+        self.duplicator.width
+    }
+
+    pub fn height(&self) -> u32 {
+        self.duplicator.height
+    }
+
+    pub fn path(&self) -> FramePath {
+        self.bridge.path()
+    }
+
+    pub fn config(&self) -> &CaptureConfig {
+        &self.config
+    }
+
+    /// 首帧之后才有 SPS。SDP 的 fmtp 必须用这里的真实 `profile-level-id`，
+    /// 不要写死——level 会随分辨率变化（1920×1200@60 是 Main@5.0）。
+    pub fn sps(&self) -> Option<SpsInfo> {
+        self.sps
+    }
+
+    pub fn capabilities(&self) -> Result<Capabilities> {
+        self.encoder.capabilities()
+    }
+
+    /// 驱动支持的最高 NVENC API 版本。
+    pub fn driver_version(&self) -> String {
+        self.encoder.driver_version()
+    }
+
+    /// 抓一帧并编码，码流以 Annex-B 追加到 `out`。
+    ///
+    /// - `Ok(None)`：超时，桌面没有变化。**这不是错误**，DXGI 是变化驱动的。
+    /// - `Err(CaptureError::AccessLost)`：桌面分辨率变了 / 切换了显示器 / 锁屏，
+    ///   需要丢弃整个 `ScreenEncoder` 并重新 `new()`。
+    pub fn next_frame(&mut self, timeout_ms: u32, out: &mut Vec<u8>) -> Result<Option<Frame>> {
+        let Some((desktop, info)) = self.duplicator.acquire(timeout_ms)? else {
+            return Ok(None);
+        };
+        let transfer_ms = self.bridge.transfer(&desktop)?;
+        self.duplicator.release()?;
+
+        let before = out.len();
+        let encoded = self.encoder.encode(out)?;
+        if self.sps.is_none() {
+            if let Some(sps_nal) = h264::find_sps(&out[before..]) {
+                self.sps = h264::parse_sps(sps_nal);
+            }
+        }
+
+        Ok(Some(Frame {
+            is_keyframe: encoded.is_keyframe,
+            bytes: encoded.bytes as usize,
+            encode_ms: encoded.encode_ms,
+            transfer_ms,
+            accumulated_frames: info.accumulated_frames,
+            index: self.frames.fetch_add(1, Ordering::Relaxed),
+        }))
+    }
+
+    /// 运行时改码率（多观众时按人数降码率），下一帧强制为 IDR。
+    pub fn set_bitrate(&mut self, bitrate: u32) -> Result<()> {
+        self.config.bitrate = bitrate;
+        self.encoder.reconfigure(bitrate, true)
+    }
+
+    /// 强制下一帧为关键帧（新观众接入时用，避免它等满一个 GOP）。
+    pub fn force_keyframe(&mut self) -> Result<()> {
+        self.encoder.force_keyframe()
+    }
+
+    /// 编码器能力（最大分辨率、MB/s 上限等）。
+    pub fn encoder_capabilities(&self) -> Result<Capabilities> {
+        self.encoder.capabilities()
+    }
+}
+
+use windows::core::Interface;

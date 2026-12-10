@@ -356,6 +356,23 @@ export const protocol = {
     invoke<void>('share_signal_send', { to, data }),
   shareSignalStatus: () => invoke<ShareSignalStatusDto>('share_signal_status'),
   shareSignalStop: () => invoke<void>('share_signal_stop'),
+  // ---------- 媒体面（Rust：DXGI 采集 + NVENC 硬编 + webrtc-rs 发送） ----------
+  /** 启动采集与编码链路；返回真实分辨率、编码路径与 profile-level-id */
+  shareMediaStart: (options: ShareMediaStartDto) =>
+    invoke<ShareMediaInfoDto>('share_media_start', { options }),
+  shareMediaStop: () => invoke<void>('share_media_stop'),
+  /** 为某个观众建连接并返回完整 offer SDP（已等 ICE 收集完成） */
+  shareMediaOffer: (viewer: string) => invoke<string>('share_media_offer', { viewer }),
+  shareMediaAnswer: (viewer: string, sdp: string) =>
+    invoke<void>('share_media_answer', { viewer, sdp }),
+  shareMediaIce: (viewer: string, candidate: unknown) =>
+    invoke<void>('share_media_ice', { viewer, candidate }),
+  shareMediaClose: (viewer: string) => invoke<void>('share_media_close', { viewer }),
+  shareMediaStats: () => invoke<ShareMediaStatsDto>('share_media_stats'),
+  shareMediaSetBitrate: (bitrate: number) => invoke<void>('share_media_set_bitrate', { bitrate }),
+  shareMediaPause: (paused: boolean) => invoke<void>('share_media_pause', { paused }),
+  shareMediaRequestKeyframe: () => invoke<void>('share_media_request_keyframe'),
+
   shareAudioStart: () => invoke<{ sampleRate: number; channels: number }>('share_audio_start'),
   shareAudioRead: (maxFrames: number) =>
     invoke<ArrayBuffer>('share_audio_read', { maxFrames }),
@@ -388,4 +405,67 @@ export function errorText(error: unknown): string {
   if (typeof error === 'string') return error
   if (error instanceof Error) return error.message
   return '操作失败，请稍后重试'
+}
+
+// ---------- 媒体面 DTO ----------
+
+export interface ShareMediaIceServerDto {
+  urls: string[]
+  username?: string
+  credential?: string
+}
+
+export interface ShareMediaStartDto {
+  fps?: number
+  /** 单个观众的目标码率（bps） */
+  bitrate?: number
+  /** 采集哪个显示器；省略 = 第一个已连接桌面的 */
+  output?: number
+  /** 上行总预算（bps），多观众时按人数平分 */
+  uplinkCap?: number
+  iceServers?: ShareMediaIceServerDto[]
+}
+
+export interface ShareMediaInfoDto {
+  width: number
+  height: number
+  fps: number
+  bitrate: number
+  /** `zero-copy` 或 `cpu-bridge` */
+  path: string
+  pathDesc: string
+  profileLevelId: string
+  profile: string
+  level: string
+  driverVersion: string
+}
+
+export type ShareMediaViewerState = 'connecting' | 'watching' | 'failed' | 'closed'
+
+export interface ShareMediaViewerDto {
+  id: string
+  state: ShareMediaViewerState
+  framesSent: number
+  bytesSent: number
+  bitrateMbps: number
+}
+
+export interface ShareMediaSnapshotDto {
+  frames: number
+  fps: number
+  bitrateMbps: number
+  keyframes: number
+  encodeMs: number
+  transferMs: number
+  timeouts: number
+}
+
+export interface ShareMediaStatsDto {
+  running: boolean
+  info: ShareMediaInfoDto | null
+  capture: ShareMediaSnapshotDto
+  viewers: ShareMediaViewerDto[]
+  effectiveBitrate: number
+  baseBitrate: number
+  uplinkCap: number
 }

@@ -15,6 +15,7 @@
 
 pub mod audio;
 pub mod error;
+pub mod media;
 pub mod signal;
 
 use std::sync::{Arc, Mutex};
@@ -121,6 +122,8 @@ pub fn setup(app: &tauri::App) {
     app.manage(share);
     // 信令服务是独立状态：房主模式进入共享页时就能监听端口。
     signal::setup(app);
+    // 媒体主机：DXGI 采集 + NVENC 硬编 + webrtc-rs 发送。
+    media::setup(app);
 }
 
 #[cfg(test)]

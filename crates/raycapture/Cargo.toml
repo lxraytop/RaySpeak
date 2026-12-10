@@ -1,0 +1,42 @@
+[package]
+name = "raycapture"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.77"
+description = "Windows 屏幕采集 + NVENC 硬件 H.264 编码，输出 Annex-B 码流"
+license = "MIT OR Apache-2.0"
+readme = "README.md"
+keywords = ["screen-capture", "nvenc", "h264", "dxgi", "webrtc"]
+categories = ["multimedia::video", "api-bindings"]
+
+# 自成 workspace 根：即使被放进某个父 workspace 目录里，也不会被自动吸收，
+# `cargo run --example` 在本目录内始终可用。
+[workspace]
+
+[dependencies]
+# NVENC 绑定：手写 FFI，但用 bindgen 对官方 SDK 13.1 头文件做过全量 ABI 校验
+# （size/offset/enum），自带 12.0→13.1 的 API 版本阶梯与每个结构体的分版本 _VER。
+mini-nvcodec = "0.2.1"
+thiserror = "2"
+windows-core = "0.62"
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Direct3D11",
+    "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Dxgi_Common",
+    "Win32_Graphics_Gdi",
+    "Win32_System_Com",
+] }
+
+[dev-dependencies]
+env_logger = "0.11"
+log = "0.4"
+
+[[example]]
+name = "encode_to_file"
+path = "examples/encode_to_file.rs"
+
+[[example]]
+name = "probe"
+path = "examples/probe.rs"

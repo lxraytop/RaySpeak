@@ -2081,7 +2081,17 @@ pub fn run() {
             share::signal::share_signal_stop,
             share::share_audio_start,
             share::share_audio_read,
-            share::share_audio_stop
+            share::share_audio_stop,
+            share::media::share_media_start,
+            share::media::share_media_stop,
+            share::media::share_media_offer,
+            share::media::share_media_answer,
+            share::media::share_media_ice,
+            share::media::share_media_close,
+            share::media::share_media_stats,
+            share::media::share_media_set_bitrate,
+            share::media::share_media_pause,
+            share::media::share_media_request_keyframe
         ])
         .run(tauri::generate_context!())
         .expect("error while running RaySpeak");

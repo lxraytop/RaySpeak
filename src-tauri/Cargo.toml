@@ -59,6 +59,16 @@ windows = { version = "0.62", features = [
     "Win32_UI_WindowsAndMessaging",
 ] }
 
+# 屏幕共享媒体面：DXGI 采集 + NVENC 硬编。独立 crate，放在仓库内 crates/raycapture，
+# 自带 README，可以整体拷出去单独发布。
+raycapture = { path = "../crates/raycapture" }
+# Rust 侧 WebRTC：webrtc 是异步封装，rtc 是 sans-I/O 核心。
+webrtc = "0.21"
+rtc = "0.21"
+bytes = "1"
+async-trait = "0.1"
+rand = "0.8"
+
 [patch.crates-io]
 # Vendored to expose the `initserver` properties (server name/icon) that
 # tsclient-rs 0.2.7 parses but discards.
