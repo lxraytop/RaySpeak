@@ -1,516 +1,856 @@
-// 虚拟网内的信令 mesh。
-//
-// 每个 RaySpeak 客户端在 EasyTier 虚拟 IP 上监听 TCP 信令端口，用 EasyTier 的
-// 节点列表（easytier-cli peer -o json）发现同房间成员，再两两建立连接交换
-// WebRTC 的 SDP / ICE。信令流量只经过 EasyTier 虚拟网，不经过 TeamSpeak 服务器，
-// 也不需要任何第三方信令服务。
+//! 屏幕共享的信令服务（对齐 piik 的「应用自带服务端」形态）。
+//!
+//! piik 的 `cmd/piik-app` 把房间服务端和 Web 界面打在一个程序里：房主打开应用就已经
+//! 有了服务端，观众用邀请码连上来。这里照同样的分工实现：
+//!
+//! - **房主**：在本机起一个 WebSocket 服务端（默认端口 7980），房间名来自邀请码；
+//!   房主自己也是房间里的一个成员（走进程内通道，不绕 localhost）。
+//! - **观众**：直连房主的 `ws://<地址>:<端口>`；跨网络时把 `url` 指向自建中继
+//!   （`server/share-relay/server.mjs`），线协议完全一样。
+//! - 服务端只做两件事：维护成员表 + 原样转发 SDP/ICE 字符串。
+//!
+//! 为什么不再走 TeamSpeak 文本消息：那条通道有长度上限和「N 条 / M 秒」的泛洪保护，
+//! 超额消息会被**静默丢弃**，而 `sendtextmessage` 不等回执，本机完全看不出来。一条
+//! 几 KB 的 SDP 必须切片，任意一片丢了整条就永远拼不齐——屏幕共享卡在「正在连接
+//! 共享者」就是这么来的。WebSocket 没有这些限制：一条 offer 就是一个帧。
+//!
+//! 信令负载保持不透明（`data: string`）：服务端不解析 SDP，媒体侧换实现
+//! （P2P / SFU）不需要动服务端。
 
-use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::collections::HashMap;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
 
-use serde::Deserialize;
-use serde_json::{json, Value};
-use tauri::{AppHandle, Emitter};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
+use futures_util::{SinkExt, StreamExt};
+use serde::{Deserialize, Serialize};
+use tauri::{AppHandle, Emitter, Manager, State};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::Mutex as AsyncMutex;
+use tokio::sync::{mpsc, oneshot};
+use tokio_tungstenite::tungstenite::Message;
 
-use super::{NetworkInfo, SharePeer};
+use super::error;
 
-const DISCOVERY_TICK: Duration = Duration::from_secs(3);
-const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(8);
+/// 默认端口。房主模式下监听这个端口；被占用时可在设置里改。
+pub const DEFAULT_PORT: u16 = 7980;
+/// 一个房间最多 1 个房主 + 20 个观众（与 piik 的上限一致）。
+const MAX_VIEWERS: usize = 20;
+const MAX_FRAME_BYTES: usize = 256 * 1024;
 
-#[derive(Clone)]
-struct PeerState {
-    peer_id: String,
-    nickname: String,
-    ip: String,
-    connected: bool,
-    latency_ms: Option<f64>,
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Debug)]
+#[serde(rename_all = "lowercase")]
+pub enum Role {
+    Host,
+    Viewer,
 }
 
-type Writer = Arc<AsyncMutex<OwnedWriteHalf>>;
+#[derive(Clone, Serialize, Deserialize, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct PeerView {
+    pub id: String,
+    pub name: String,
+    pub role: String,
+    pub me: bool,
+}
+
+/// 前端看到的状态。
+/// `phase`：`off` 未启动 / `listening` 房主已开端口 / `joining` 观众正在连 /
+/// `ready` 已进房间 / `error` 失败。
+#[derive(Clone, Serialize, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct SignalStatus {
+    /// 本机是否就是服务端（本机监听端口）。决定 `share_signal_send` 走哪条路：
+    /// 本机服务端直接路由，远端成员写自己的 WebSocket。
+    pub local_server: bool,
+    pub role: String,
+    pub phase: String,
+    pub room: String,
+    pub self_id: String,
+    pub host_id: String,
+    pub peers: Vec<PeerView>,
+    /// 房主：本机可达地址；观众：对端地址
+    pub url: String,
+    pub port: u16,
+    pub lan_ip: String,
+    pub error: Option<String>,
+}
+
+impl Default for SignalStatus {
+    fn default() -> Self {
+        Self {
+            local_server: false,
+            role: "viewer".into(),
+            phase: "off".into(),
+            room: String::new(),
+            self_id: String::new(),
+            host_id: String::new(),
+            peers: Vec::new(),
+            url: String::new(),
+            port: DEFAULT_PORT,
+            lan_ip: String::new(),
+            error: None,
+        }
+    }
+}
+
+/// 一个成员的出口：本机成员直接进事件流，远端成员写进它的 WebSocket。
+#[derive(Clone)]
+enum Sink {
+    Local,
+    Remote(mpsc::UnboundedSender<Message>),
+}
+
+struct Peer {
+    name: String,
+    role: Role,
+    sink: Sink,
+}
+
+struct Room {
+    pin: String,
+    host: Option<String>,
+    peers: HashMap<String, Peer>,
+}
 
 struct Inner {
+    status: SignalStatus,
+    /// 房间表：房主模式下是权威数据；观众模式下不用（远端维护）。
+    rooms: Arc<Mutex<HashMap<String, Room>>>,
+    /// 停止信号：停掉监听/连接任务。
+    stop: Option<oneshot::Sender<()>>,
+    /// 观众模式的出站通道（连到别人的服务端）。
+    outbound: Option<mpsc::UnboundedSender<String>>,
+}
+
+pub struct SignalServer {
     app: AppHandle,
-    info: NetworkInfo,
-    conns: Mutex<HashMap<String, Writer>>,
-    peers: Mutex<HashMap<String, PeerState>>,
-    dialing: Mutex<HashSet<String>>,
-    tasks: Mutex<Vec<tokio::task::JoinHandle<()>>>,
-    running: AtomicBool,
+    inner: Mutex<Inner>,
+    gen: Arc<AtomicU64>,
 }
 
-impl Inner {
-    fn emit_peers(&self) {
-        let mut list: Vec<SharePeer> = self
-            .peers
-            .lock()
-            .unwrap()
-            .values()
-            .map(|peer| SharePeer {
-                peer_id: peer.peer_id.clone(),
-                nickname: peer.nickname.clone(),
-                ip: peer.ip.clone(),
-                connected: peer.connected,
-                latency_ms: peer.latency_ms,
-            })
-            .collect();
-        list.sort_by(|a, b| a.ip.cmp(&b.ip));
-        let _ = self.app.emit("ts://share-peers", list);
-    }
-
-    fn mark_connected(&self, peer_id: &str, nickname: &str, ip: &str) {
-        let mut peers = self.peers.lock().unwrap();
-        let entry = peers
-            .entry(peer_id.to_string())
-            .or_insert_with(|| PeerState {
-                peer_id: peer_id.to_string(),
-                nickname: nickname.to_string(),
-                ip: ip.to_string(),
-                connected: false,
-                latency_ms: None,
-            });
-        entry.connected = true;
-        if !nickname.is_empty() {
-            entry.nickname = nickname.to_string();
-        }
-        if !ip.is_empty() {
-            entry.ip = ip.to_string();
-        }
-    }
-
-    fn mark_disconnected(&self, peer_id: &str) {
-        if let Some(peer) = self.peers.lock().unwrap().get_mut(peer_id) {
-            peer.connected = false;
-        }
-    }
-}
-
-#[derive(Clone)]
-pub struct SignalMesh {
-    inner: Arc<Inner>,
-}
-
-impl SignalMesh {
-    pub async fn start(
-        app: AppHandle,
-        cli: std::path::PathBuf,
-        rpc_port: u16,
-        info: NetworkInfo,
-    ) -> Result<Self, String> {
-        let listener = bind_with_retry(&info.ip, info.signal_port).await?;
-        let mesh = Self {
-            inner: Arc::new(Inner {
-                app,
-                info,
-                conns: Mutex::new(HashMap::new()),
-                peers: Mutex::new(HashMap::new()),
-                dialing: Mutex::new(HashSet::new()),
-                tasks: Mutex::new(Vec::new()),
-                running: AtomicBool::new(true),
+impl SignalServer {
+    pub fn new(app: AppHandle) -> Self {
+        Self {
+            app,
+            inner: Mutex::new(Inner {
+                status: SignalStatus::default(),
+                rooms: Arc::new(Mutex::new(HashMap::new())),
+                stop: None,
+                outbound: None,
             }),
+            gen: Arc::new(AtomicU64::new(0)),
+        }
+    }
+
+    pub fn status(&self) -> SignalStatus {
+        self.inner.lock().unwrap().status.clone()
+    }
+
+    fn patch<F: FnOnce(&mut SignalStatus)>(&self, edit: F) {
+        let status = {
+            let mut inner = self.inner.lock().unwrap();
+            edit(&mut inner.status);
+            inner.status.clone()
         };
-
-        let accept = tokio::spawn(accept_loop(mesh.inner.clone(), listener));
-        let discovery = tokio::spawn(discovery_loop(mesh.inner.clone(), cli, rpc_port));
-        mesh.inner.tasks.lock().unwrap().extend([accept, discovery]);
-        mesh.inner.emit_peers();
-        Ok(mesh)
+        let _ = self.app.emit("ts://share-signal-state", status);
     }
 
-    pub fn peers_snapshot(&self) -> Vec<SharePeer> {
-        let mut list: Vec<SharePeer> = self
-            .inner
-            .peers
-            .lock()
-            .unwrap()
-            .values()
-            .map(|peer| SharePeer {
-                peer_id: peer.peer_id.clone(),
-                nickname: peer.nickname.clone(),
-                ip: peer.ip.clone(),
-                connected: peer.connected,
-                latency_ms: peer.latency_ms,
-            })
-            .collect();
-        list.sort_by(|a, b| a.ip.cmp(&b.ip));
-        list
-    }
-
-    pub async fn send(&self, to: &str, message: &str) -> Result<(), String> {
-        let targets: Vec<Writer> = {
-            let conns = self.inner.conns.lock().unwrap();
-            if to == "*" {
-                conns.values().cloned().collect()
-            } else {
-                match conns.get(to) {
-                    Some(writer) => vec![writer.clone()],
-                    None => return Err("对方不在线".into()),
-                }
-            }
-        };
-        if targets.is_empty() {
-            return Err("房间内还没有其他成员".into());
-        }
-        let payload = json!({
-            "type": "signal",
-            "from": self.inner.info.peer_id,
-            "to": to,
-            "message": message,
-        });
-        for writer in targets {
-            write_json(&writer, &payload).await?;
-        }
-        Ok(())
-    }
-
-    /// Manual fallback when EasyTier's peer list is unavailable: dial a
-    /// teammate's virtual IP directly. The room handshake still applies.
-    pub async fn connect_ip(&self, ip: &str) -> Result<(), String> {
-        let ip = ip.trim();
-        if ip.parse::<std::net::Ipv4Addr>().is_err() {
-            return Err("请输入有效的虚拟 IP".into());
-        }
-        let stream = tokio::time::timeout(
-            Duration::from_secs(5),
-            TcpStream::connect((ip, self.inner.info.signal_port)),
-        )
-        .await
-        .map_err(|_| "连接虚拟 IP 超时".to_string())?
-        .map_err(|error| format!("连接虚拟 IP 失败: {error}"))?;
-        let inner = self.inner.clone();
-        let remote_ip = ip.to_string();
-        tokio::spawn(async move {
-            handle_conn(inner, stream, false, remote_ip).await;
-        });
-        Ok(())
-    }
-
-    pub async fn stop(&self) {
-        self.inner.running.store(false, Ordering::Release);
-        for task in self.inner.tasks.lock().unwrap().drain(..) {
-            task.abort();
-        }
-        self.inner.conns.lock().unwrap().clear();
-        self.inner.peers.lock().unwrap().clear();
-        self.inner.dialing.lock().unwrap().clear();
-        let _ = self.inner.app.emit("ts://share-peers", Vec::<SharePeer>::new());
-    }
-}
-
-async fn bind_with_retry(ip: &str, port: u16) -> Result<TcpListener, String> {
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
-    loop {
-        match TcpListener::bind((ip, port)).await {
-            Ok(listener) => return Ok(listener),
-            Err(error) => {
-                if tokio::time::Instant::now() >= deadline {
-                    return Err(format!("无法在虚拟网卡上监听信令端口 {port}: {error}"));
-                }
-                tokio::time::sleep(Duration::from_millis(300)).await;
-            }
+    fn log(&self, line: impl Into<String>) {
+        // 日志缓冲只有一个所有者（ShareManager）：「连接诊断」面板读的就是它。
+        if let Some(share) = self.app.try_state::<Arc<super::ShareManager>>() {
+            share.log(line);
+        } else {
+            let _ = self.app.emit("ts://share-log", line.into());
         }
     }
 }
 
-async fn accept_loop(inner: Arc<Inner>, listener: TcpListener) {
-    while inner.running.load(Ordering::Acquire) {
-        match listener.accept().await {
-            Ok((stream, _)) => {
-                let inner = inner.clone();
-                let remote_ip = stream
-                    .peer_addr()
-                    .map(|addr| addr.ip().to_string())
-                    .unwrap_or_default();
-                tokio::spawn(async move {
-                    handle_conn(inner, stream, false, remote_ip).await;
-                });
-            }
-            Err(_) => tokio::time::sleep(Duration::from_millis(200)).await,
-        }
+// ---------------- 线协议 ----------------
+
+#[derive(Deserialize, Debug)]
+#[serde(tag = "op", rename_all = "lowercase")]
+enum ClientOp {
+    Join {
+        room: String,
+        role: Role,
+        name: String,
+        #[serde(default)]
+        pin: String,
+    },
+    Signal {
+        #[serde(default)]
+        to: String,
+        data: String,
+    },
+    Ping,
+    Pong,
+    Leave,
+}
+
+#[derive(Serialize, Debug, Clone)]
+#[serde(tag = "op", rename_all = "lowercase")]
+enum ServerOp {
+    Welcome {
+        #[serde(rename = "self")]
+        me: String,
+        host: String,
+        peers: Vec<PeerView>,
+    },
+    Roster {
+        peers: Vec<PeerView>,
+    },
+    Signal {
+        from: String,
+        data: String,
+    },
+    Pong,
+    Error {
+        code: String,
+        message: String,
+    },
+}
+
+impl ServerOp {
+    fn text(&self) -> String {
+        serde_json::to_string(self).unwrap_or_default()
     }
 }
 
-async fn write_json(writer: &Writer, value: &Value) -> Result<(), String> {
-    let mut guard = writer.lock().await;
-    let mut line = value.to_string();
-    line.push('\n');
-    guard
-        .write_all(line.as_bytes())
-        .await
-        .map_err(|error| error.to_string())?;
-    guard.flush().await.map_err(|error| error.to_string())
+fn short_id() -> String {
+    uuid::Uuid::new_v4().simple().to_string()[..8].to_string()
 }
 
-async fn handle_conn(
-    inner: Arc<Inner>,
-    stream: TcpStream,
-    outbound: bool,
-    remote_ip_hint: String,
+fn roster_of(room: &Room, me: &str) -> Vec<PeerView> {
+    let mut list: Vec<PeerView> = room
+        .peers
+        .iter()
+        .map(|(id, peer)| PeerView {
+            id: id.clone(),
+            name: peer.name.clone(),
+            role: match peer.role {
+                Role::Host => "host".into(),
+                Role::Viewer => "viewer".into(),
+            },
+            me: id == me,
+        })
+        .collect();
+    // 房主排第一，其余按名字：界面顺序必须稳定，否则每次成员变化都会跳。
+    list.sort_by_key(|item| (item.role != "host", item.name.to_lowercase(), item.id.clone()));
+    list
+}
+
+/// 房间内广播（`to` 为空）或单播。本机成员走事件流，远端成员写 WebSocket。
+fn deliver(
+    app: &AppHandle,
+    rooms: &Arc<Mutex<HashMap<String, Room>>>,
+    room_code: &str,
+    from: &str,
+    to: &str,
+    data: &str,
 ) {
-    let (read_half, write_half) = stream.into_split();
-    let writer: Writer = Arc::new(AsyncMutex::new(write_half));
-    let hello = json!({
-        "type": "hello",
-        "peer": inner.info.peer_id,
-        "name": inner.info.nickname,
-        "room": inner.info.room_id,
-    });
-    if write_json(&writer, &hello).await.is_err() {
-        return;
+    let frame = ServerOp::Signal { from: from.to_string(), data: data.to_string() }.text();
+    // 先把目标收集出来再发：emit 会同步回调前端，若还持着 rooms 锁，
+    // 前端一个回信（share_signal_send）就会在同一个 std::Mutex 上自锁。
+    let targets: Vec<Sink> = {
+        let guards = rooms.lock().unwrap();
+        let Some(room) = guards.get(room_code) else { return };
+        room.peers
+            .iter()
+            .filter(|(id, _)| id.as_str() != from)
+            .filter(|(id, _)| to.is_empty() || to == "*" || to == id.as_str())
+            .map(|(_, peer)| peer.sink.clone())
+            .collect()
+    };
+    for sink in targets {
+        match sink {
+            Sink::Local => {
+                let _ = app.emit(
+                    "ts://share-signal",
+                    serde_json::json!({ "from": from, "data": data }),
+                );
+            }
+            Sink::Remote(sender) => {
+                let _ = sender.send(Message::Text(frame.clone().into()));
+            }
+        }
+    }
+}
+
+/// 成员表变了：本机成员发事件让前端合并，远端成员收 `roster` 帧。
+fn push_roster(app: &AppHandle, rooms: &Arc<Mutex<HashMap<String, Room>>>, room_code: &str) {
+    // 每个人的 roster 里 `me` 标记不同，所以要分别生成；同样在锁外发送。
+    let frames: Vec<(Sink, Vec<PeerView>)> = {
+        let guards = rooms.lock().unwrap();
+        let Some(entry) = guards.get(room_code) else { return };
+        entry
+            .peers
+            .iter()
+            .map(|(id, peer)| (peer.sink.clone(), roster_of(entry, id)))
+            .collect()
+    };
+    for (sink, list) in frames {
+        match sink {
+            Sink::Local => {
+                let _ = app.emit("ts://share-session-roster", list);
+            }
+            Sink::Remote(sender) => {
+                let _ = sender.send(Message::Text(ServerOp::Roster { peers: list }.text().into()));
+            }
+        }
+    }
+}
+
+// ---------------- 房主：进程内服务端 ----------------
+
+#[tauri::command]
+pub async fn share_signal_start(
+    state: State<'_, Arc<SignalServer>>,
+    role: Role,
+    room: String,
+    name: String,
+    pin: Option<String>,
+    url: Option<String>,
+    port: Option<u16>,
+) -> Result<SignalStatus, String> {
+    let room = sanitize_room(&room)?;
+    let name = sanitize_name(&name);
+    let pin: String = pin
+        .unwrap_or_default()
+        .trim()
+        .chars()
+        .take(32)
+        .collect();
+
+    // 先停掉旧的（含旧端口），再按新参数起来。
+    let _ = stop_inner(state.inner().clone());
+    let my_gen = state.gen.fetch_add(1, Ordering::SeqCst) + 1;
+    let server = Arc::clone(state.inner());
+    let me = short_id();
+
+    // 远端地址：观众一定是远端；房主在「自建中继 / 自部署服务端」时也是远端，
+    // 只有没人给地址时才是本机自带服务端。这三种情况的线协议完全一样。
+    let remote = url
+        .unwrap_or_default()
+        .trim()
+        .to_string();
+    let remote = if remote.is_empty() { None } else { Some(remote) };
+
+    if let Some(target) = remote {
+        if !(target.starts_with("ws://") || target.starts_with("wss://")) {
+            return Err(error::server("bad-url", "需要一个 ws:// 或 wss:// 地址"));
+        }
+        server.patch(|status| {
+            *status = SignalStatus {
+                local_server: false,
+                role: if role == Role::Host { "host".into() } else { "viewer".into() },
+                phase: "joining".into(),
+                room: room.clone(),
+                self_id: me.clone(),
+                host_id: String::new(),
+                peers: Vec::new(),
+                url: target.clone(),
+                port: 0,
+                lan_ip: String::new(),
+                error: None,
+            };
+        });
+        let (tx, rx) = mpsc::unbounded_channel::<String>();
+        {
+            let mut guard = server.inner.lock().unwrap();
+            guard.outbound = Some(tx);
+        }
+        spawn_remote(server.clone(), my_gen, me.clone(), name, room, pin, target, rx, role);
+        return Ok(server.status());
     }
 
-    let mut lines = BufReader::new(read_half).lines();
-    let Some((remote_peer, remote_name)) = read_hello(&mut lines, &inner).await else {
-        return;
-    };
-    if remote_peer == inner.info.peer_id {
-        return;
+    if role == Role::Viewer {
+        return Err(error::server("bad-url", "观众需要一个 ws:// 或 wss:// 地址"));
     }
-    let mut remote_ip = peer_ip(&inner, &remote_peer);
-    if remote_ip.is_empty() {
-        remote_ip = remote_ip_hint;
-    }
-    // Both sides may dial at once. Converge on the socket initiated by the
-    // lexicographically smaller peer id so a race cannot close both links.
-    let preferred = (inner.info.peer_id < remote_peer) == outbound;
-    let replaced = {
-        let mut conns = inner.conns.lock().unwrap();
-        let existing = conns.get(&remote_peer).cloned();
-        if existing.is_some() && !preferred {
-            return;
-        }
-        conns.insert(remote_peer.clone(), writer.clone());
-        existing
-    };
-    if let Some(replaced) = replaced {
-        drop(replaced);
-    }
-    inner.mark_connected(&remote_peer, &remote_name, &remote_ip);
-    inner.emit_peers();
 
-    let my_id = inner.info.peer_id.clone();
-    while let Ok(Some(line)) = lines.next_line().await {
-        if !inner.running.load(Ordering::Acquire) {
-            break;
+    let port = port.unwrap_or(DEFAULT_PORT);
+    // 端口被上一次的监听占着时先等一下：`stop_inner` 已经通知旧任务退出，
+    // 但 listener 的 drop 是异步的，抢在它前面 bind 会拿到 EADDRINUSE。
+    let mut listener = None;
+    let mut last_error = String::new();
+    for _ in 0..6 {
+        match TcpListener::bind(("0.0.0.0", port)).await {
+            Ok(bound) => {
+                listener = Some(bound);
+                break;
+            }
+            Err(e) => {
+                last_error = e.to_string();
+                tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+            }
         }
-        let Ok(value) = serde_json::from_str::<Value>(&line) else {
-            continue;
-        };
-        if value.get("type").and_then(Value::as_str) != Some("signal") {
-            continue;
-        }
-        let to = value.get("to").and_then(Value::as_str).unwrap_or("*");
-        if to != "*" && to != my_id {
-            continue;
-        }
-        // 发送者身份以握手中的 peer id 为准，不信任消息里自报的 from。
-        let from = remote_peer.clone();
-        let message = value
-            .get("message")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_string();
-        let _ = inner.app.emit(
-            "ts://share-signal",
-            json!({ "from": from, "message": message }),
+    }
+    let Some(listener) = listener else {
+        return Err(error::server("listen-failed", format!("端口 {port} 无法监听：{last_error}")));
+    };
+    let lan = lan_ip();
+    let (stop_tx, stop_rx) = oneshot::channel();
+    {
+        let guard = server.inner.lock().unwrap();
+        guard.rooms.lock().unwrap().insert(
+            room.clone(),
+            Room {
+                pin,
+                host: Some(me.clone()),
+                peers: HashMap::from([(
+                    me.clone(),
+                    Peer { name: name.clone(), role: Role::Host, sink: Sink::Local },
+                )]),
+            },
         );
     }
-
-    let removed = {
-        let mut conns = inner.conns.lock().unwrap();
-        let current_is_ours = conns
-            .get(&remote_peer)
-            .map(|current| Arc::ptr_eq(current, &writer))
-            .unwrap_or(false);
-        if current_is_ours {
-            conns.remove(&remote_peer);
-        }
-        current_is_ours
-    };
-    inner.dialing.lock().unwrap().remove(&remote_peer);
-    if removed {
-        inner.mark_disconnected(&remote_peer);
-        inner.emit_peers();
-    }
-}
-
-fn peer_ip(inner: &Inner, peer_id: &str) -> String {
-    inner
-        .peers
-        .lock()
-        .unwrap()
-        .get(peer_id)
-        .map(|peer| peer.ip.clone())
-        .unwrap_or_default()
-}
-
-async fn read_hello(
-    lines: &mut tokio::io::Lines<BufReader<OwnedReadHalf>>,
-    inner: &Arc<Inner>,
-) -> Option<(String, String)> {
-    let line = tokio::time::timeout(HANDSHAKE_TIMEOUT, lines.next_line())
-        .await
-        .ok()?
-        .ok()??;
-    let value: Value = serde_json::from_str(&line).ok()?;
-    if value.get("type").and_then(Value::as_str) != Some("hello") {
-        return None;
-    }
-    if value.get("room").and_then(Value::as_str) != Some(inner.info.room_id.as_str()) {
-        return None;
-    }
-    let peer = value.get("peer").and_then(Value::as_str)?.to_string();
-    let name = value
-        .get("name")
-        .and_then(Value::as_str)
-        .unwrap_or("RaySpeak")
-        .to_string();
-    Some((peer, name))
-}
-
-#[derive(Deserialize)]
-struct CliPeer {
-    #[serde(default)]
-    ipv4: String,
-    #[serde(default)]
-    hostname: String,
-    #[serde(default)]
-    cost: String,
-    #[serde(default)]
-    lat_ms: String,
-}
-
-async fn discovery_loop(inner: Arc<Inner>, cli: std::path::PathBuf, rpc_port: u16) {
-    while inner.running.load(Ordering::Acquire) {
-        let peers = query_peers(&cli, rpc_port).await;
-        if let Some(peers) = peers {
-            apply_discovery(&inner, peers);
-            inner.emit_peers();
-            dial_missing(&inner).await;
-        }
-        tokio::time::sleep(DISCOVERY_TICK).await;
-    }
-}
-
-async fn query_peers(cli: &std::path::PathBuf, rpc_port: u16) -> Option<Vec<CliPeer>> {
-    let mut command = tokio::process::Command::new(cli);
-    command
-        .arg("-p")
-        .arg(format!("127.0.0.1:{rpc_port}"))
-        .arg("-o")
-        .arg("json")
-        .arg("peer")
-        .kill_on_drop(true);
-    // release 构建没有控制台；不设置 CREATE_NO_WINDOW 时，每 3 秒一次的子进程
-    // 都会弹出一个终端窗口。
-    #[cfg(windows)]
     {
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        command.creation_flags(CREATE_NO_WINDOW);
+        let mut guard = server.inner.lock().unwrap();
+        guard.stop = Some(stop_tx);
     }
-    let output = tokio::time::timeout(Duration::from_secs(6), command.output())
-        .await
-        .ok()?
-        .ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    serde_json::from_slice(&output.stdout).ok()
+    server.patch(|status| {
+        *status = SignalStatus {
+            local_server: true,
+            role: "host".into(),
+            phase: "listening".into(),
+            room: room.clone(),
+            self_id: me.clone(),
+            host_id: me.clone(),
+            peers: vec![PeerView {
+                id: me.clone(),
+                name: name.clone(),
+                role: "host".into(),
+                me: true,
+            }],
+            url: format!("ws://{lan}:{port}"),
+            port,
+            lan_ip: lan.clone(),
+            error: None,
+        };
+    });
+    let rooms = server.inner.lock().unwrap().rooms.clone();
+    let app = server.app.clone();
+    let gen = server.gen.clone();
+    let code = room.clone();
+    tauri::async_runtime::spawn(accept_loop(listener, stop_rx, rooms, code, app, gen, my_gen));
+    server.log(format!("信令服务已启动：ws://{lan}:{port}，房间 {room}"));
+    Ok(server.status())
 }
 
-fn apply_discovery(inner: &Arc<Inner>, list: Vec<CliPeer>) {
-    let mut seen = HashSet::new();
-    let mut updates: Vec<(String, String, Option<f64>)> = Vec::new();
-    for item in list {
-        if item.cost == "Local" || !item.hostname.starts_with("rs-") {
-            continue;
-        }
-        let peer_id = item.hostname.trim_start_matches("rs-").to_string();
-        if peer_id.is_empty() || peer_id == inner.info.peer_id || item.ipv4.is_empty() {
-            continue;
-        }
-        let latency = item.lat_ms.trim().parse::<f64>().ok();
-        seen.insert(peer_id.clone());
-        updates.push((peer_id, item.ipv4, latency));
+fn sanitize_room(room: &str) -> Result<String, String> {
+    let trimmed: String = room
+        .trim()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-')
+        .take(32)
+        .collect();
+    if trimmed.is_empty() {
+        return Err(error::server("bad-room", "房间号不能为空"));
     }
+    Ok(trimmed)
+}
 
-    {
-        let mut peers = inner.peers.lock().unwrap();
-        let keep: HashSet<String> = peers
-            .iter()
-            .filter(|(_, peer)| peer.connected)
-            .map(|(id, _)| id.clone())
-            .collect();
-        peers.retain(|id, _| seen.contains(id) || keep.contains(id));
-        for (peer_id, ip, latency) in updates {
-            let entry = peers.entry(peer_id.clone()).or_insert_with(|| PeerState {
-                peer_id: peer_id.clone(),
-                nickname: format!("rs-{peer_id}"),
-                ip: ip.clone(),
-                connected: false,
-                latency_ms: latency,
-            });
-            entry.ip = ip;
-            entry.latency_ms = latency;
-        }
+fn sanitize_name(name: &str) -> String {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        "未命名".to_string()
+    } else {
+        trimmed.chars().take(24).collect()
     }
 }
 
-async fn dial_missing(inner: &Arc<Inner>) {
-    let targets: Vec<(String, String)> = {
-        let peers = inner.peers.lock().unwrap();
-        let conns = inner.conns.lock().unwrap();
-        let mut dialing = inner.dialing.lock().unwrap();
-        let mut targets = Vec::new();
-        for (peer_id, peer) in peers.iter() {
-            if peer.connected || conns.contains_key(peer_id) || peer.ip.is_empty() {
-                continue;
-            }
-            if dialing.insert(peer_id.clone()) {
-                targets.push((peer_id.clone(), peer.ip.clone()));
-            }
+async fn accept_loop(
+    listener: TcpListener,
+    mut stop: oneshot::Receiver<()>,
+    rooms: Arc<Mutex<HashMap<String, Room>>>,
+    room_code: String,
+    app: AppHandle,
+    gen: Arc<AtomicU64>,
+    my_gen: u64,
+) {
+    loop {
+        if gen.load(Ordering::SeqCst) != my_gen {
+            return;
         }
-        targets
-    };
-
-    for (peer_id, ip) in targets {
-        let inner = inner.clone();
-        tokio::spawn(async move {
-            let port = inner.info.signal_port;
-            match tokio::time::timeout(Duration::from_secs(5), TcpStream::connect((ip.as_str(), port)))
-                .await
-            {
-                Ok(Ok(stream)) => {
-                    handle_conn(inner.clone(), stream, true, ip.clone()).await;
-                }
-                _ => {}
-            }
-            inner.dialing.lock().unwrap().remove(&peer_id);
+        // 必须能被 stop 打断：否则 listener 一直活着，端口不释放，
+        // 下一次「重开房间」就必然 EADDRINUSE（这是之前完全用不了的直接原因）。
+        let accepted = tokio::select! {
+            _ = &mut stop => return,
+            result = listener.accept() => result,
+        };
+        let Ok((stream, addr)) = accepted else { return };
+        let rooms = rooms.clone();
+        let code = room_code.clone();
+        let app = app.clone();
+        let gen = gen.clone();
+        tauri::async_runtime::spawn(async move {
+            serve_peer(stream, addr, rooms, code, app, gen, my_gen).await;
         });
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
+/// 一个远端连接：join → 转发 → 断开时清理成员并广播新成员表。
+async fn serve_peer(
+    stream: TcpStream,
+    addr: SocketAddr,
+    rooms: Arc<Mutex<HashMap<String, Room>>>,
+    room_code: String,
+    app: AppHandle,
+    gen: Arc<AtomicU64>,
+    my_gen: u64,
+) {
+    let Ok(ws) = tokio_tungstenite::accept_async(stream).await else { return };
+    let (mut writer, mut reader) = ws.split();
+    let (tx, mut rx) = mpsc::unbounded_channel::<Message>();
+    let writer_task = tauri::async_runtime::spawn(async move {
+        while let Some(message) = rx.recv().await {
+            if writer.send(message).await.is_err() {
+                break;
+            }
+        }
+    });
 
-    #[test]
-    fn parses_easytier_cli_peer_json() {
-        let raw = r#"[
-          {"cidr":"","ipv4":"","hostname":"rs-deadbeef","cost":"Local","lat_ms":"-","loss_rate":"-","rx_bytes":"-","tx_bytes":"-","tunnel_proto":"-","nat_type":"PortRestricted","id":"1","version":"2.6.4"},
-          {"cidr":"10.126.126.7/24","ipv4":"10.126.126.7","hostname":"rs-0a1b2c3d","cost":"p2p","lat_ms":"18.20","loss_rate":"0.0%","rx_bytes":"1 kB","tx_bytes":"1 kB","tunnel_proto":"tcp","nat_type":"PortRestricted","id":"2","version":"2.6.4"},
-          {"cidr":"","ipv4":"","hostname":"PublicServer_x_server","cost":"p2p","lat_ms":"580.90","loss_rate":"0.0%","rx_bytes":"1 kB","tx_bytes":"1 kB","tunnel_proto":"tcp","nat_type":"Unknown","id":"3","version":"2.7.0"}
-        ]"#;
-        let peers: Vec<CliPeer> = serde_json::from_str(raw).unwrap();
-        assert_eq!(peers.len(), 3);
-        assert_eq!(peers[1].hostname, "rs-0a1b2c3d");
-        assert_eq!(peers[1].ipv4, "10.126.126.7");
-        assert_eq!(peers[1].lat_ms, "18.20");
-        assert_eq!(peers[2].cost, "p2p");
+    let peer_id = short_id();
+    let mut joined = false;
+
+    while let Some(Ok(message)) = reader.next().await {
+        if gen.load(Ordering::SeqCst) != my_gen {
+            break;
+        }
+        let text = match message {
+            Message::Text(text) => text.to_string(),
+            Message::Binary(bytes) => String::from_utf8_lossy(&bytes).to_string(),
+            Message::Close(_) => break,
+            Message::Ping(payload) => {
+                let _ = tx.send(Message::Pong(payload));
+                continue;
+            }
+            _ => continue,
+        };
+        if text.len() > MAX_FRAME_BYTES {
+            let _ = tx.send(Message::Text(
+                ServerOp::Error { code: "frame-too-large".into(), message: "信令超过 256 KB".into() }
+                    .text()
+                    .into(),
+            ));
+            continue;
+        }
+        let Ok(op) = serde_json::from_str::<ClientOp>(&text) else {
+            let _ = tx.send(Message::Text(
+                ServerOp::Error { code: "bad-frame".into(), message: "无法解析的信令".into() }
+                    .text()
+                    .into(),
+            ));
+            continue;
+        };
+        match op {
+            ClientOp::Ping => {
+                let _ = tx.send(Message::Text(ServerOp::Pong.text().into()));
+            }
+            ClientOp::Pong => {}
+            ClientOp::Leave => break,
+            ClientOp::Join { room, role, name, pin } => {
+                if joined {
+                    continue;
+                }
+                if room != room_code {
+                    let _ = tx.send(Message::Text(
+                        ServerOp::Error { code: "room/unknown".into(), message: "这个服务端没有这个房间".into() }
+                            .text()
+                            .into(),
+                    ));
+                    break;
+                }
+                let refusal = {
+                    let mut guards = rooms.lock().unwrap();
+                    let Some(entry) = guards.get_mut(&room_code) else { break };
+                    if role == Role::Host {
+                        Some(("room/host-exists", "房间里已经有房主"))
+                    } else if !entry.pin.is_empty() && entry.pin != pin {
+                        Some(("room/pin", "房间口令不正确"))
+                    } else if entry.host.is_none() {
+                        Some(("room/closed", "共享者已经离开"))
+                    } else if entry.peers.len() > MAX_VIEWERS {
+                        Some(("room/full", "观众已满（最多 20 位）"))
+                    } else {
+                        entry.peers.insert(
+                            peer_id.clone(),
+                            Peer { name: sanitize_name(&name), role, sink: Sink::Remote(tx.clone()) },
+                        );
+                        None
+                    }
+                };
+                if let Some((code, message)) = refusal {
+                    let _ = tx.send(Message::Text(
+                        ServerOp::Error { code: code.into(), message: message.into() }.text().into(),
+                    ));
+                    break;
+                }
+                joined = true;
+                let (host, peers) = {
+                    let guards = rooms.lock().unwrap();
+                    match guards.get(&room_code) {
+                        Some(entry) => (
+                            entry.host.clone().unwrap_or_default(),
+                            roster_of(entry, &peer_id),
+                        ),
+                        None => (String::new(), Vec::new()),
+                    }
+                };
+                let _ = tx.send(Message::Text(
+                    ServerOp::Welcome { me: peer_id.clone(), host, peers }.text().into(),
+                ));
+                push_roster(&app, &rooms, &room_code);
+                let _ = app.emit("ts://share-log", format!("{addr} 加入房间（{peer_id}）"));
+            }
+            ClientOp::Signal { to, data } => {
+                if !joined {
+                    continue;
+                }
+                deliver(&app, &rooms, &room_code, &peer_id, &to, &data);
+            }
+        }
     }
+
+    if joined {
+        rooms.lock().unwrap().get_mut(&room_code).map(|entry| entry.peers.remove(&peer_id));
+        push_roster(&app, &rooms, &room_code);
+    }
+    let _ = app.emit("ts://share-log", format!("{addr} 离开房间"));
+    drop(tx);
+    let _ = writer_task.await;
+}
+
+// ---------------- 观众：连别人的服务端 ----------------
+
+/// 连一台远端信令服务（观众连房主，或房主连自建中继）。
+fn spawn_remote(
+    server: Arc<SignalServer>,
+    my_gen: u64,
+    me: String,
+    name: String,
+    room: String,
+    pin: String,
+    url: String,
+    inbound: mpsc::UnboundedReceiver<String>,
+    role: Role,
+) {
+    let app = server.app.clone();
+    let gen = server.gen.clone();
+    tauri::async_runtime::spawn(async move {
+        let result =
+            run_remote(&server, gen.clone(), my_gen, &me, &name, &room, &pin, &url, inbound, role)
+                .await;
+        if gen.load(Ordering::SeqCst) != my_gen {
+            return;
+        }
+        match result {
+            Ok(()) => server.patch(|status| {
+                status.phase = "off".into();
+                status.error = Some("信令连接已断开".into());
+            }),
+            Err(message) => server.patch(|status| {
+                status.phase = "error".into();
+                status.error = Some(error::server("connect-failed", message));
+            }),
+        }
+        let _ = app;
+    });
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_remote(
+    server: &Arc<SignalServer>,
+    gen: Arc<AtomicU64>,
+    my_gen: u64,
+    me: &str,
+    name: &str,
+    room: &str,
+    pin: &str,
+    url: &str,
+    mut inbound: mpsc::UnboundedReceiver<String>,
+    role: Role,
+) -> Result<(), String> {
+    let (ws, _) = tokio_tungstenite::connect_async(url)
+        .await
+        .map_err(|e| format!("无法连接 {url}：{e}"))?;
+    let (mut writer, mut reader) = ws.split();
+    let role_str = match role {
+        Role::Host => "host",
+        Role::Viewer => "viewer",
+    };
+    let join = serde_json::json!({ "op": "join", "room": room, "role": role_str, "name": name, "pin": pin });
+    writer
+        .send(Message::Text(join.to_string().into()))
+        .await
+        .map_err(|e| e.to_string())?;
+    server.log(format!("已连接信令服务 {url}（{role_str}）"));
+
+    loop {
+        tokio::select! {
+            Some(text) = inbound.recv() => {
+                if gen.load(Ordering::SeqCst) != my_gen {
+                    return Ok(());
+                }
+                let _ = writer.send(Message::Text(text.into())).await;
+            }
+            message = reader.next() => {
+                if gen.load(Ordering::SeqCst) != my_gen {
+                    return Ok(());
+                }
+                let Some(Ok(message)) = message else { return Ok(()) };
+                match message {
+                    Message::Text(text) => handle_server_frame(server, me, url, &text.to_string()),
+                    Message::Binary(bytes) => {
+                        handle_server_frame(server, me, url, &String::from_utf8_lossy(&bytes))
+                    }
+                    Message::Ping(payload) => {
+                        let _ = writer.send(Message::Pong(payload)).await;
+                    }
+                    Message::Close(_) => return Ok(()),
+                    _ => {}
+                }
+            }
+            else => return Ok(()),
+        }
+    }
+}
+
+fn handle_server_frame(server: &Arc<SignalServer>, me: &str, url: &str, text: &str) {
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(text) else { return };
+    match value.get("op").and_then(|op| op.as_str()).unwrap_or_default() {
+        "welcome" => {
+            let peers: Vec<PeerView> =
+                serde_json::from_value(value.get("peers").cloned().unwrap_or_default()).unwrap_or_default();
+            let host = value
+                .get("host")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default()
+                .to_string();
+            // `self` 是服务端分配的成员 id，必须用它：本地生成的那个在房间里不存在，
+            // 拿错会把「自己」当成别人（成员列表里出现自己、离房判断也失效）。
+            let self_id = value
+                .get("self")
+                .and_then(|v| v.as_str())
+                .filter(|id| !id.is_empty())
+                .map(|id| id.to_string())
+                .unwrap_or_else(|| me.to_string());
+            server.patch(|status| {
+                status.phase = "ready".into();
+                status.host_id = host;
+                status.peers = peers;
+                status.url = url.to_string();
+                status.self_id = self_id;
+                status.error = None;
+            });
+        }
+        "roster" => {
+            let peers: Vec<PeerView> =
+                serde_json::from_value(value.get("peers").cloned().unwrap_or_default()).unwrap_or_default();
+            let _ = server.app.emit("ts://share-session-roster", peers);
+        }
+        "signal" => {
+            let from = value.get("from").and_then(|v| v.as_str()).unwrap_or_default();
+            let data = value.get("data").and_then(|v| v.as_str()).unwrap_or_default();
+            let _ = server
+                .app
+                .emit("ts://share-signal", serde_json::json!({ "from": from, "data": data }));
+        }
+        "ping" => {
+            // 服务端心跳：回 pong 由写端在下次发送时带上；这里只记一笔，避免死链。
+            server.patch(|_| {});
+        }
+        "error" => {
+            let message = value
+                .get("message")
+                .and_then(|v| v.as_str())
+                .unwrap_or("信令服务拒绝")
+                .to_string();
+            server.patch(|status| {
+                status.phase = "error".into();
+                status.error = Some(error::server("room-denied", message));
+            });
+        }
+        _ => {}
+    }
+}
+
+// ---------------- 命令 ----------------
+
+#[tauri::command]
+pub fn share_signal_status(state: State<'_, Arc<SignalServer>>) -> SignalStatus {
+    state.status()
+}
+
+#[tauri::command]
+pub async fn share_signal_send(
+    state: State<'_, Arc<SignalServer>>,
+    to: String,
+    data: String,
+) -> Result<(), String> {
+    if data.len() > MAX_FRAME_BYTES {
+        return Err(error::server("frame-too-large", "信令超过 256 KB"));
+    }
+    let server = Arc::clone(state.inner());
+    let status = server.status();
+    if status.phase != "ready" && status.phase != "listening" {
+        return Err(error::server("not-connected", "信令服务还没就绪"));
+    }
+    let frame = serde_json::json!({ "op": "signal", "to": to, "data": data }).to_string();
+    // 判据是「本机是不是服务端」，不是角色：relay 模式下房主也是远端成员，
+    // 它的信令必须写自己的 WebSocket，本地房间表里根本没有这个房间。
+    if !status.local_server {
+        let sender = server.inner.lock().unwrap().outbound.clone();
+        let sender = sender.ok_or_else(|| error::server("not-connected", "信令连接已关闭"))?;
+        sender
+            .send(frame)
+            .map_err(|_| error::server("not-connected", "信令连接已断开"))?;
+        return Ok(());
+    }
+    let rooms = server.inner.lock().unwrap().rooms.clone();
+    deliver(&server.app, &rooms, &status.room, &status.self_id, &to, &data);
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn share_signal_stop(state: State<'_, Arc<SignalServer>>) -> Result<(), String> {
+    stop_inner(Arc::clone(state.inner()))
+}
+
+fn stop_inner(server: Arc<SignalServer>) -> Result<(), String> {
+    server.gen.fetch_add(1, Ordering::SeqCst);
+    {
+        let mut guard = server.inner.lock().unwrap();
+        if let Some(stop) = guard.stop.take() {
+            let _ = stop.send(());
+        }
+        guard.outbound = None;
+        guard.rooms.lock().unwrap().clear();
+        guard.status = SignalStatus::default();
+    }
+    let _ = server.app.emit("ts://share-signal-state", SignalStatus::default());
+    Ok(())
+}
+
+pub fn setup(app: &tauri::App) {
+    app.manage(Arc::new(SignalServer::new(app.handle().clone())));
+}
+
+fn lan_ip() -> String {
+    // 多试几个目标：只有一个能连通就够（内网里 8.8.8.8 通常到不了，
+    // 但本地运营商 DNS 往往通）。全都失败时兜底 127.0.0.1 —— 绝不能返回空串，
+    // 否则邀请码里会出现 `ws://:7980` 这种连自己都解析不了的地址。
+    for probe in ["8.8.8.8:80", "114.114.114.114:80", "223.5.5.5:80"] {
+        let Ok(socket) = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)) else { continue };
+        if socket.connect(probe).is_err() {
+            continue;
+        }
+        if let Ok(addr) = socket.local_addr() {
+            if let IpAddr::V4(ip) = addr.ip() {
+                if !ip.is_loopback() && !ip.is_unspecified() {
+                    return ip.to_string();
+                }
+            }
+        }
+    }
+    "127.0.0.1".to_string()
 }

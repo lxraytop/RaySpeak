@@ -32,7 +32,9 @@ impl Encoder {
         let mut encoder = OpusEncoder::new(SampleRate::Hz48000, channels, application)
             .map_err(|error| format!("创建 Opus 编码器失败：{error}"))?;
         let _ = encoder.set_bitrate(Bitrate::BitsPerSecond((config.bitrate * 1000) as i32));
-        let _ = encoder.set_complexity(10);
+        // 音乐模式每帧的编码复杂度更高（还要 96 kb/s 以上），用 8 换回一点
+        // 每帧预算：共享音频时引擎线程一旦超过 20 ms 就会掉帧（听感是咔嗒）。
+        let _ = encoder.set_complexity(if config.music_mode { 8 } else { 10 });
         let _ = encoder.set_inband_fec(true);
         let _ = encoder.set_packet_loss_perc(5);
         let _ = encoder.set_dtx(false);

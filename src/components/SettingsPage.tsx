@@ -1,4 +1,11 @@
-import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react'
+import {
+  useCallback,
+  useEffect,
+  useRef,
+  useState,
+  useSyncExternalStore,
+  type ReactNode,
+} from 'react'
 import {
   AudioLines,
   Bell,
@@ -41,6 +48,7 @@ import {
   type Settings,
 } from '../settings'
 import { groupMap } from '../data/mock'
+import { AppShareCard } from './AppShareCard'
 import {
   errorText,
   listenEvent,
@@ -57,6 +65,14 @@ import {
 } from '../notify'
 import { stripClientTags } from '../utils/tsText'
 import { clearLocalStore } from '../utils/localStore'
+import { share } from '../share'
+import {
+  DEFAULT_CONFIG,
+  isStunUrl,
+  isTurnUrl,
+  shareConfig,
+  type ShareConfig,
+} from '../share/config'
 import {
   HotkeyInput,
   Segmented,
@@ -122,7 +138,7 @@ const protocolRows = [
   ['服务器管理', '踢人/封禁/移动/频道创建编辑删除/自身资料已封装，其余走原始命令', '内核已支持'],
   ['频道组与资料', '频道组、客户端描述、平台与数据库 ID 通过 clientinfo 查询', '内核已支持'],
   ['音频处理', 'WebCodecs Opus、抖动缓冲、AEC/降噪、VAD、立体声与音乐模式', '内核已支持'],
-  ['屏幕共享', '原生 WGC 采集 + WebRTC，经 EasyTier 公共节点组网，独立页面且不影响语音', '应用层支持'],
+  ['屏幕共享', '原生 WGC 采集 + WebRTC P2P，信令复用 TeamSpeak 或自建中继，独立页面且不影响语音', '应用层支持'],
   ['ServerQuery', '内核不使用 10011 查询端口，管理命令走客户端连接', '内核不提供'],
   ['好友与头像', 'TS 协议无好友在线态与服务器头像，只能本地存储或生成', '内核不提供'],
 ] as const
@@ -285,6 +301,12 @@ export function SettingsPage({
   onClose,
   onToast,
 }: Props) {
+  // 屏幕共享配置独立存放：共享层是单例，设置页与共享页订阅同一份 store。
+  const shareCfg = useSyncExternalStore(shareConfig.subscribe, shareConfig.get)
+  const updateShare = (patch: Partial<ShareConfig>) => {
+    shareConfig.update(patch)
+    share.applyConfig()
+  }
   const [listening, setListening] = useState(false)
   const [probing, setProbing] = useState(false)
   const [probeRows, setProbeRows] = useState<
@@ -1411,6 +1433,14 @@ export function SettingsPage({
                 </SettingRow>
               </SetCard>
 
+              <AppShareCard
+                settings={settings}
+                connected={connected}
+                demoMode={demoMode}
+                onChange={onChange}
+                onToast={onToast}
+              />
+
               <SetCard title="采集诊断">
                 <div className="perm-row">
                   <span>采集引擎</span>
@@ -2126,131 +2156,164 @@ export function SettingsPage({
               </SetCard>
 
               <SetCard
-                title="屏幕共享网络"
-                desc="只影响本机；修改后需停止并重新开启共享网络"
+                title="屏幕共享"
+                desc="控制面与媒体面分离：房主自带 WebSocket 信令服务（或连自建中继），画面走 WebRTC P2P"
               >
                 <SettingRow
-                  title="连接方式"
-                  desc="自动：能直连就直连，打洞失败时经公共节点中转；仅 P2P 不经中继，跨网可能连不上；仅中继最稳，但延迟略高"
+                  title="信令方式"
+                  desc="本机信令：房主一开就监听端口，好友用邀请码直连，零部署；自建中继：把邀请码里的地址换成你自己的 WebSocket 服务，可跨网络"
                 >
                   <Segmented
-                    value={settings.shareNetwork.transport}
+                    value={shareCfg.provider}
                     options={[
-                      { value: 'auto', label: '自动' },
-                      { value: 'p2p', label: '仅 P2P' },
-                      { value: 'relay', label: '仅中继' },
+                      { value: 'local', label: '本机信令' },
+                      { value: 'relay', label: '自建中继' },
                     ]}
-                    onChange={(transport) =>
-                      onChange({ shareNetwork: { ...settings.shareNetwork, transport } })
+                    onChange={(value) =>
+                      updateShare({ provider: value === 'relay' ? 'relay' : 'local' })
                     }
                   />
                 </SettingRow>
+                {shareCfg.provider === 'relay' && (
+                  <>
+                    <SettingRow
+                      title="中继地址"
+                      desc="ws:// 或 wss://；放在 HTTPS 后面时必须用 wss://，否则浏览器会拒绝"
+                    >
+                      <input
+                        className="text-input"
+                        key={`relay-${shareCfg.relayUrl}`}
+                        defaultValue={shareCfg.relayUrl}
+                        placeholder="wss://share.example.com/ws"
+                        onBlur={(event) => updateShare({ relayUrl: event.target.value.trim() })}
+                      />
+                    </SettingRow>
+                    <SettingRow title="中继房间" desc="留空则用频道派生的房间；多个频道共用一台中继时可以区分">
+                      <input
+                        className="text-input"
+                        key={`room-${shareCfg.relayRoom}`}
+                        defaultValue={shareCfg.relayRoom}
+                        placeholder="留空 = 按频道"
+                        onBlur={(event) => updateShare({ relayRoom: event.target.value.trim() })}
+                      />
+                    </SettingRow>
+                    <SettingRow title="中继口令" desc="可选；与服务端的 SHARE_RELAY_TOKEN 一致">
+                      <input
+                        className="text-input"
+                        type="password"
+                        key={`token-${shareCfg.relayToken}`}
+                        defaultValue={shareCfg.relayToken}
+                        onBlur={(event) => updateShare({ relayToken: event.target.value.trim() })}
+                      />
+                    </SettingRow>
+                  </>
+                )}
+                <SettingRow title="观看人数上限" desc="共享者本机判定；超出时观众会收到明确的拒绝原因">
+                  <Select
+                    value={String(shareCfg.maxViewers)}
+                    options={[2, 4, 8, 12, 20].map((value) => ({
+                      value: String(value),
+                      label: `${value} 人`,
+                    }))}
+                    onChange={(value) => updateShare({ maxViewers: Number(value) })}
+                  />
+                </SettingRow>
                 <SettingRow
-                  title="画质优先"
-                  desc="流畅：带宽不足时优先保帧率，适合操作演示；清晰：优先保分辨率，适合文字、代码"
+                  title="带宽不足时"
+                  desc="清晰：死保分辨率（共享桌面文字推荐）；均衡：分辨率和帧率各让一点；流畅：死保帧率"
                 >
                   <Segmented
-                    value={settings.shareNetwork.degradation}
+                    value={shareCfg.degradation}
                     options={[
-                      { value: 'framerate', label: '流畅' },
+                      { value: 'balanced', label: '均衡' },
                       { value: 'resolution', label: '清晰' },
+                      { value: 'framerate', label: '流畅' },
                     ]}
-                    onChange={(degradation) =>
-                      onChange({ shareNetwork: { ...settings.shareNetwork, degradation } })
+                    onChange={(value) =>
+                      updateShare({
+                        degradation:
+                          value === 'resolution'
+                            ? 'resolution'
+                            : value === 'framerate'
+                              ? 'framerate'
+                              : 'balanced',
+                      })
                     }
+                  />
+                </SettingRow>
+                <SettingRow title="开始时在频道发邀请" desc="带邀请码的一条消息，方便没打开共享页的成员加入">
+                  <Switch
+                    checked={shareCfg.announceInChat}
+                    onChange={(value) => updateShare({ announceInChat: value })}
                   />
                 </SettingRow>
                 <SettingRow
-                  title="多节点兜底"
-                  desc="同时连最多 4 个可达节点，单个节点掉线仍能发现成员；关闭后只连测速最快的一个"
+                  title="STUN 服务器"
+                  desc="每行一个，按顺序尝试；留空会退回内置公共 STUN"
                 >
-                  <Switch
-                    checked={settings.shareNetwork.multiRelay}
-                    onChange={(multiRelay) =>
-                      onChange({ shareNetwork: { ...settings.shareNetwork, multiRelay } })
-                    }
+                  <textarea
+                    className="text-input share-stun-input"
+                    key={`stun-${shareCfg.ice.stun.join(',')}`}
+                    rows={2}
+                    defaultValue={shareCfg.ice.stun.join('\n')}
+                    onBlur={(event) => {
+                      const stun = event.target.value
+                        .split('\n')
+                        .map((line) => line.trim())
+                        .filter(isStunUrl)
+                      updateShare({
+                        ice: {
+                          ...shareCfg.ice,
+                          stun: stun.length ? stun : DEFAULT_CONFIG.ice.stun,
+                        },
+                      })
+                    }}
                   />
                 </SettingRow>
                 <SettingRow
-                  title="帮助转发他人流量"
-                  desc="作为公共中继时转发其他房间的数据；关闭只转发本房间，减少流量与隐私暴露"
+                  title="TURN 服务器"
+                  desc="可选：直连（打洞）失败时转发画面。自建 Piik 站点通常自带"
                 >
-                  <Switch
-                    checked={settings.shareNetwork.relayForeign}
-                    onChange={(relayForeign) =>
-                      onChange({ shareNetwork: { ...settings.shareNetwork, relayForeign } })
-                    }
+                  <input
+                    className="text-input"
+                    key={`turn-${shareCfg.ice.turn}`}
+                    defaultValue={shareCfg.ice.turn}
+                    placeholder="turn:turn.example.com:3478"
+                    onBlur={(event) => {
+                      const turn = event.target.value.trim()
+                      updateShare({
+                        ice: { ...shareCfg.ice, turn: isTurnUrl(turn) ? turn : '' },
+                      })
+                    }}
                   />
                 </SettingRow>
-                <details className="share-net-advanced">
-                  <summary>高级参数（通常保持默认）</summary>
-                  <SettingRow
-                    title="路由策略"
-                    desc="延迟优先会绕开拥塞链路；最短路径按跳数选路"
-                  >
-                    <Segmented
-                      value={settings.shareNetwork.routeMode}
-                      options={[
-                        { value: 'latency', label: '延迟优先' },
-                        { value: 'shortest', label: '最短路径' },
-                      ]}
-                      onChange={(routeMode) =>
-                        onChange({ shareNetwork: { ...settings.shareNetwork, routeMode } })
-                      }
-                    />
-                  </SettingRow>
-                  <SettingRow
-                    title="MTU"
-                    desc="过大可能被链路分片；自动按 EasyTier 加密后的默认值"
-                  >
-                    <Select
-                      value={String(settings.shareNetwork.mtu)}
-                      options={[
-                        { value: '0', label: '自动（1360）' },
-                        { value: '1200', label: '1200 · 最稳' },
-                        { value: '1300', label: '1300' },
-                        { value: '1360', label: '1360 · 默认' },
-                        { value: '1400', label: '1400' },
-                      ]}
-                      onChange={(value) =>
-                        onChange({
-                          shareNetwork: { ...settings.shareNetwork, mtu: Number(value) },
-                        })
-                      }
-                    />
-                  </SettingRow>
-                  <SettingRow
-                    title="传输压缩"
-                    desc="zstd 对文字、代码窗口收益明显；视频画面收益很小且多占 CPU"
-                  >
-                    <Segmented
-                      value={settings.shareNetwork.compression}
-                      options={[
-                        { value: 'none', label: '关闭' },
-                        { value: 'zstd', label: 'zstd' },
-                      ]}
-                      onChange={(compression) =>
-                        onChange({ shareNetwork: { ...settings.shareNetwork, compression } })
-                      }
-                    />
-                  </SettingRow>
-                  <SettingRow
-                    title="诊断日志级别"
-                    desc="warn 只保留警告与错误；info 会输出路由与发现细节，适合排障"
-                  >
-                    <Segmented
-                      value={settings.shareNetwork.logLevel}
-                      options={[
-                        { value: 'info', label: 'info' },
-                        { value: 'warn', label: 'warn' },
-                        { value: 'error', label: 'error' },
-                      ]}
-                      onChange={(logLevel) =>
-                        onChange({ shareNetwork: { ...settings.shareNetwork, logLevel } })
-                      }
-                    />
-                  </SettingRow>
-                </details>
+                {isTurnUrl(shareCfg.ice.turn) && (
+                  <>
+                    <SettingRow title="TURN 用户名" desc="由你的 TURN 服务提供">
+                      <input
+                        className="text-input"
+                        key={`turn-user-${shareCfg.ice.turnUser}`}
+                        defaultValue={shareCfg.ice.turnUser}
+                        onBlur={(event) =>
+                          updateShare({
+                            ice: { ...shareCfg.ice, turnUser: event.target.value.trim() },
+                          })
+                        }
+                      />
+                    </SettingRow>
+                    <SettingRow title="TURN 密码" desc="只保存在本机，不会发给对端">
+                      <input
+                        className="text-input"
+                        type="password"
+                        key={`turn-pass-${shareCfg.ice.turnPass}`}
+                        defaultValue={shareCfg.ice.turnPass}
+                        onBlur={(event) =>
+                          updateShare({ ice: { ...shareCfg.ice, turnPass: event.target.value } })
+                        }
+                      />
+                    </SettingRow>
+                  </>
+                )}
               </SetCard>
 
               <SetCard title="预览与诊断" desc="演示事件只在浏览器预览模式生效">

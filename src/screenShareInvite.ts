@@ -1,24 +1,24 @@
-// 屏幕共享邀请码。
+// 屏幕共享邀请码（v3）。
 //
-// 只包含「频道 + 共享 PIN + 主中继节点」：房间名与密钥仍由 Rust 按
-// SERVER_ADDR + 频道 ID 本地派生，所以邀请码里没有服务器地址，也不含密钥。
-// 好友必须在同一台 TeamSpeak 服务器上，导入后会切到同一频道、套用同一 PIN 与节点。
+// 与 v2 的区别：房间不再依附 TeamSpeak 频道，而是**房主自己的信令服务地址 + 房间号**。
+// 这与 piik 的邀请链接同构——邀请码就是「去哪儿连、进哪个房间、口令是什么」。
+//
+// 码里只有房主地址（局域网 IP 或自建中继域名）、房间号与 PIN，
+// 不含服务器地址、密钥或身份凭据。真正的加密由 WebRTC 的 DTLS-SRTP 负责。
 
 export interface ShareInvite {
-  version: 1
-  channelId: string
-  channelName: string
-  nodeId: string
-  /** 自定义中继 URI（tcp/udp/ws/wss）；内置节点仍然只用 nid */
-  customNode: string
+  version: 3
+  /** 信令服务地址：ws://192.168.1.7:7980 或 wss://share.example.com */
+  url: string
+  /** 房间号 */
+  room: string
   pin: string
+  /** 房主昵称，只用于界面上显示「谁在共享」 */
+  hostName: string
 }
 
-const PREFIX = 'RS1.'
-// 频道 ID 在真实会话里是纯数字；兼容历史/演示数据里的 c 前缀。
-const CHANNEL_ID = /^c?\d{1,20}$/
-const NODE_ID = /^[a-z0-9][a-z0-9-]{0,31}$/
-const NODE_URI = /^(tcp|udp|ws|wss):\/\/[^\s/]{3,120}$/i
+const PREFIX = 'RS3.'
+const URL_PATTERN = /^wss?:\/\/[^\s/]{3,200}$/i
 
 function toBase64Url(text: string): string {
   const bytes = new TextEncoder().encode(text)
@@ -36,14 +36,12 @@ function fromBase64Url(value: string): string {
 }
 
 export function encodeInvite(invite: ShareInvite): string {
-  const custom = invite.customNode.trim()
   const payload = {
-    v: 1,
-    cid: invite.channelId.replace(/^c/, ''),
-    cname: invite.channelName.slice(0, 64),
-    nid: invite.nodeId,
+    v: 3,
+    url: invite.url.slice(0, 200),
+    room: invite.room.slice(0, 32),
     pin: invite.pin.slice(0, 32),
-    ...(NODE_URI.test(custom) ? { nuri: custom.slice(0, 128) } : {}),
+    host: invite.hostName.slice(0, 24),
   }
   return PREFIX + toBase64Url(JSON.stringify(payload))
 }
@@ -57,32 +55,29 @@ export function decodeInvite(raw: string): ShareInvite | null {
   } catch {
     return null
   }
-  if (!parsed || parsed.v !== 1) return null
-  const rawCid = typeof parsed.cid === 'string' ? parsed.cid : ''
-  if (!CHANNEL_ID.test(rawCid)) return null
-  const channelId = rawCid.replace(/^c/, '')
-  const nodeId = typeof parsed.nid === 'string' ? parsed.nid : ''
-  const customNode = typeof parsed.nuri === 'string' ? parsed.nuri : ''
-  const pin = typeof parsed.pin === 'string' ? parsed.pin : ''
+  if (!parsed || parsed.v !== 3) return null
+  const url = typeof parsed.url === 'string' ? parsed.url : ''
+  const room = typeof parsed.room === 'string' ? parsed.room : ''
+  if (!URL_PATTERN.test(url) || !room) return null
   return {
-    version: 1,
-    channelId,
-    channelName: typeof parsed.cname === 'string' ? parsed.cname.slice(0, 64) : '',
-    nodeId: NODE_ID.test(nodeId) ? nodeId : '',
-    customNode: NODE_URI.test(customNode) ? customNode.slice(0, 128) : '',
-    pin: pin.slice(0, 32),
+    version: 3,
+    url,
+    room: room.replace(/[^A-Za-z0-9-]/g, '').slice(0, 32),
+    pin: typeof parsed.pin === 'string' ? parsed.pin.slice(0, 32) : '',
+    hostName: typeof parsed.host === 'string' ? parsed.host.slice(0, 24) : '',
   }
 }
 
-const INVITE_IN_TEXT = /RS1\.[A-Za-z0-9_-]{8,4096}/
+const INVITE_IN_TEXT = /RS3\.[A-Za-z0-9_-]{8,4096}/
 
-/** 从一段聊天文本里找出可用的屏幕共享邀请码（没有或无效返回 null）。 */
+/** 从一段聊天文本里找出可用的邀请码（没有或无效返回 null）。 */
 export function findShareInvite(text: string): ShareInvite | null {
-  const match = text.match(INVITE_IN_TEXT)
-  return match ? decodeInvite(match[0]) : null
+  const found = INVITE_IN_TEXT.exec(text)
+  if (!found) return null
+  return decodeInvite(found[0])
 }
 
-/** 展示聊天正文时把邀请码本身藏掉，避免一大串 base64 占满气泡。 */
+/** 聊天里只显示人能读的部分：把邀请码本身从文本里抹掉。 */
 export function stripInviteCode(text: string): string {
-  return text.replace(INVITE_IN_TEXT, '').replace(/[ \t]{2,}/g, ' ').trim()
+  return text.replace(new RegExp(INVITE_IN_TEXT.source, 'g'), '').replace(/\s{2,}/g, ' ').trim()
 }

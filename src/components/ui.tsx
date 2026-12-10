@@ -85,14 +85,20 @@ export function Select({
   value,
   options,
   onChange,
+  disabled = false,
 }: {
   value: string
   options: ReadonlyArray<string | { value: string; label: string }>
   onChange: (value: string) => void
+  disabled?: boolean
 }) {
   return (
     <div className="select-wrap">
-      <select value={value} onChange={(event) => onChange(event.target.value)}>
+      <select
+        value={value}
+        disabled={disabled}
+        onChange={(event) => onChange(event.target.value)}
+      >
         {options.map((option) => {
           const item = typeof option === 'string' ? { value: option, label: option } : option
           return (

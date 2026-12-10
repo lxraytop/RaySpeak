@@ -261,28 +261,37 @@ joinRoom（会消耗 RTC 时长），降噪改由本地 RNNoise 完成。保留�
 
 ### 屏幕共享（独立页面）
 
-屏幕共享完全绕开 TS3：`src/screenShare.ts` 是一个单例服务，页面
-`components/ScreenSharePage.tsx` 只负责展示；切到语音页时服务与
-`RTCPeerConnection`/采集都继续存在，所以共享不会因为换页而中断，也不碰
-`useVoice` 的麦克风与 AudioContext。
+屏幕共享把控制面与媒体面分开：控制面复用已经连通的 TeamSpeak 连接（或用户自建的
+WebSocket 中继）交换 SDP/ICE，媒体面是 WebRTC P2P，画面不进服务器。
+`src/share/` 是一个单例会话（`share`），页面 `components/ScreenSharePage.tsx` 与
+`components/share/*` 只负责展示；切到语音页时会话与 `RTCPeerConnection`/采集都继续
+存在，所以共享不会因为换页而中断，也不碰 `useVoice` 的麦克风与 AudioContext。
+
+共享者与观看者是两个独立状态机（对齐 Piik 的 HostPage / ViewerPage）：`host.ts`
+管 phase（idle/starting/live/ending/ended/error + paused），`viewer.ts` 管 stage
+（idle/joining/waiting/playing/paused/ended/error）；`index.ts` 只做房间、成员、
+信令转发、观众准入的调度与共享列表。
 
 ```
-ScreenSharePage ──► screenShare.ts ──► protocol.ts ──► src-tauri/src/share/
-                        │                                  ├─ mod.rs     房间派生/命令
-                        │                                  ├─ easytier.rs UAC helper + 内核
-                        │                                  ├─ signal.rs   发现 + TCP 信令
-                        │                                  ├─ stun.rs     虚拟网 STUN
-                        │                                  └─ capture.rs  WGC 帧泵
-                        └─ canvas.captureStream(0) ──► WebRTC ──► EasyTier TUN
+ScreenSharePage ──► share/index.ts ──► protocol.ts ──► src-tauri/src/share/
+   components/share/*        │                            ├─ mod.rs     房间/成员/采集命令
+                             ├─ link.ts   控制面门面     ├─ link.rs    信令分片与重组
+                             ├─ relay.ts  自建中继客户端  ├─ error.rs   结构化错误码
+                             ├─ host.ts   共享者状态机    └─ capture.rs WGC 帧泵
+                             ├─ viewer.ts 观看者状态机
+                             ├─ encode.ts 编解码/码率/统计
+                             └─ failure.ts 失败分类
 ```
 
-- 房间 = `sha256(SERVER_ADDR + channel_id)`，只在 Rust 计算；PIN 参与 EasyTier
-  secret，不同 PIN 进入不同网络。
-- 信令 mesh 走虚拟 IP 的 TCP 47654；媒体走 WebRTC，由 EasyTier 的 P2P 或公共
-  节点中继。
-- 本机 STUN 让 Chromium 在 mDNS 混淆下仍能拿到虚拟网 srflx candidate。
-- 采集是拉取式：前端请求一帧，Rust 才做一次 GPU 读回，并在 CPU 上缩放到目标分辨率。
-- 打包依赖 `src-tauri/resources/easytier/`（`npm run easytier:fetch`，不入库）。
+- **控制面**：默认把 JSON 信令切片塞进 TeamSpeak 文本消息（私有消息单播、
+  频道消息广播），由 `lib.rs` 的文本事件处理器拦截并转发给前端；命中 `RSSIG1|`
+  的消息不会进入聊天记录。也可以换成浏览器 WebSocket 自建中继（`server/share-relay/`）。
+- **媒体面**：共享者对每个观众一条 `RTCPeerConnection`，STUN 直连、可选 TURN 兜底；
+  没有 TUN、没有提权 helper、没有虚拟网卡。
+- **房间** = `sha256(server + channel_id)` 的前 6 字节，只在 Rust 计算；
+  成员表来自 TeamSpeak 目录快照（只算 `client_type=0` 的同频道连接）。
+- 采集是拉取式：前端轮询最新帧，Rust 做一次 GPU 读回 + CPU 缩放 + JPEG 编码。
+- 旧实现的 EasyTier 组网、本地 STUN、TCP 信令 mesh、`--share-helper` 全部删除。
 
 ## 4. 打包与图标
 

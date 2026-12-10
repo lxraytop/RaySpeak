@@ -35,13 +35,14 @@ ringbuf = "0.6"
 rustfft = "6"
 sha2 = "0.10"
 uuid = { version = "1", features = ["v4"] }
+# 屏幕共享信令压缩：SDP 是文本，deflate 后通常只剩三成，
+# 直接决定一条 SDP 要占几条 TeamSpeak 文本消息（服务器有泛洪限制）。
+flate2 = "1"
+tokio-tungstenite = "0.24"
+futures-util = "0.3"
 
 [target.'cfg(windows)'.dependencies]
-# Windows Graphics Capture for screen sharing (no WebView2 picker involved).
-windows-capture = "2.0.1"
-# Screen frames ship to the WebView as JPEG: the Tauri IPC path only moves
-# ~106MB/s, so raw 1080p RGBA (~7.3MB/frame) caps capture at 9fps.
-jpeg-encoder = "0.7"
+# 屏幕共享已改用 WebView2 原生 getDisplayMedia，不再需要自研 WGC 采集与 JPEG 编码。
 # #[implement] generates code that references ::windows_core directly.
 windows-core = "0.62"
 windows = { version = "0.62", features = [

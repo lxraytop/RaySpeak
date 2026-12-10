@@ -179,73 +179,62 @@ export interface AudioStatusDto {
   volc: VolcStatusDto
 }
 
-export interface ShareNetworkInfoDto {
-  roomId: string
-  network: string
-  peerId: string
-  nickname: string
-  ip: string
-  signalPort: number
-  nodeId: string
-  nodeLabel: string
-  nodeUri: string
-  nodeLatencyMs: number | null
+/** 可共享的应用音频目标：某个应用会话，或整个系统（pid = null）。 */
+export interface AppShareTargetDto {
+  pid: number
+  name: string
+  exe: string
+  /** 会话此刻是否在出声；false = 会话还在但暂停了 */
+  playing: boolean
 }
 
-export interface ShareNodeOptionDto {
-  id: string
-  label: string
-  uri: string
-  protocol: string
+export interface AppShareStatusDto {
+  running: boolean
+  name: string
+  pid: number | null
+  volume: number
+  levelDb: number
+  frames: number
+  underruns: number
+  idleMs: number
+  codec: number
+  /** 每帧处理耗时（混音 + 编码，毫秒，近 1 秒均值；上限 20） */
+  tickMs: number
+  /** 应用音频缓冲深度（毫秒） */
+  bufferedMs: number
+  error: string | null
+  hint: string | null
 }
 
-export interface ShareNodeProbeDto {
-  id: string
-  label: string
-  uri: string
-  protocol: string
-  latencyMs: number | null
-  jitterMs: number | null
-  reachable: boolean
-}
-
-/** EasyTier 底层参数；只影响下一次开启的共享网络。 */
-export interface ShareNetworkOptionsDto {
-  transport: 'auto' | 'p2p' | 'relay'
-  routeMode: 'latency' | 'shortest'
-  mtu: number
-  compression: 'none' | 'zstd'
-  multiRelay: boolean
-  relayForeign: boolean
-  logLevel: 'info' | 'warn' | 'error'
-}
-
+/** 房间成员：`id` 由信令服务分配，只在本次会话内有效。 */
 export interface SharePeerDto {
-  peerId: string
-  nickname: string
-  ip: string
-  connected: boolean
-  latencyMs?: number | null
+  id: string
+  name: string
+  role: string
+  me: boolean
 }
 
-export interface ShareNetworkStatusDto {
+/** 信令状态：只表示「能不能收发信令」，不代表媒体已连通。 */
+export interface ShareSignalStatusDto {
+  role: string
   phase: string
-  info: ShareNetworkInfoDto | null
+  room: string
+  selfId: string
+  hostId: string
+  peers: SharePeerDto[]
+  url: string
+  port: number
+  lanIp: string
   error: string | null
 }
 
-export interface ShareCaptureSourceDto {
-  id: string
+export interface ShareSignalStartDto {
+  role: 'host' | 'viewer'
+  room: string
   name: string
-  kind: 'monitor' | 'window'
-  width: number
-  height: number
-  primary: boolean
-}
-
-export interface ShareCaptureInfoDto {
-  id: string
-  source: ShareCaptureSourceDto
+  pin?: string | null
+  url?: string | null
+  port?: number | null
 }
 
 export const isTauri =
@@ -327,6 +316,15 @@ export const protocol = {
   audioSetPtt: (active: boolean) => invoke<void>('audio_set_ptt', { active }),
   audioSetMonitor: (active: boolean) => invoke<void>('audio_set_monitor', { active }),
   audioStats: () => invoke<AudioStats>('audio_stats'),
+  /** 只返回当前正在出声的应用（默认播放设备上的音频会话）。 */
+  appShareTargets: () => invoke<AppShareTargetDto[]>('app_share_targets'),
+  /** pid = null 表示整个系统（排除 RaySpeak 自身输出）。 */
+  appShareStart: (pid: number | null, name: string) =>
+    invoke<void>('app_share_start', { pid, name }),
+  appShareStop: () => invoke<void>('app_share_stop'),
+  appShareSetVolume: (volume: number) =>
+    invoke<void>('app_share_set_volume', { volume }),
+  appShareStatus: () => invoke<AppShareStatusDto>('app_share_status'),
   probeMicDevices: () => invoke<string>('probe_mic_devices'),
   sendVoiceData: (data: string, codec: number) =>
     invoke<void>('send_voice_data', { data, codec }),
@@ -341,53 +339,23 @@ export const protocol = {
       target,
       targetId: targetId ?? null,
     }),
-  shareNetworkStart: (
-    channelId: number,
-    nickname: string,
-    pin: string | null,
-    node: string | null,
-    peers: string[] | null,
-    options?: ShareNetworkOptionsDto,
-  ) =>
-    invoke<ShareNetworkInfoDto>('share_network_start', {
-      channelId,
-      nickname,
-      pin,
-      node,
-      peers,
-      options: options ?? null,
+  /** 已脱敏的共享诊断日志（服务器地址会被替换） */
+  shareLogs: () => invoke<string[]>('share_logs'),
+  /** 开房间：房主监听端口，观众连对端地址 */
+  shareSignalStart: (options: ShareSignalStartDto) =>
+    invoke<ShareSignalStatusDto>('share_signal_start', {
+      role: options.role,
+      room: options.room,
+      name: options.name,
+      pin: options.pin ?? null,
+      url: options.url ?? null,
+      port: options.port ?? null,
     }),
-  shareNetworkStop: () => invoke<void>('share_network_stop'),
-  shareNetworkStatus: () => invoke<ShareNetworkStatusDto | null>('share_network_status'),
-  shareNetworkLogs: () => invoke<string[]>('share_network_logs'),
-  shareProbeNodes: (custom: string[] = []) =>
-    invoke<ShareNodeProbeDto[]>('share_probe_nodes', { custom }),
-  shareProbeNode: (target: string) =>
-    invoke<ShareNodeProbeDto | null>('share_probe_node', { target }),
-  shareNodeOptions: () => invoke<ShareNodeOptionDto[]>('share_node_options'),
-  sharePeers: () => invoke<SharePeerDto[]>('share_peers'),
-  shareSendSignal: (to: string, message: string) =>
-    invoke<void>('share_send_signal', { to, message }),
-  shareConnectPeer: (ip: string) => invoke<void>('share_connect_peer', { ip }),
-  shareIceServers: () => invoke<string[]>('share_ice_servers'),
-  shareCaptureSources: () => invoke<ShareCaptureSourceDto[]>('share_capture_sources'),
-  shareCaptureStart: (sourceId: string, resolution: number, frameRate: number) =>
-    invoke<ShareCaptureInfoDto>('share_capture_start', {
-      sourceId,
-      resolution,
-      frameRate,
-    }),
-  shareCaptureFrame: (id: string) => invoke<ArrayBuffer>('share_capture_frame', { id }),
-  shareCaptureStats: (id: string) =>
-    invoke<{
-      arrived: number
-      built: number
-      captureMs: number
-      buildMs: number
-      minimized: boolean
-      lastError: string | null
-    } | null>('share_capture_stats', { id }),
-  shareCaptureStop: (id: string) => invoke<void>('share_capture_stop', { id }),
+  /** 送出一条信令：`to='*'` 房间广播，否则单播 */
+  shareSignalSend: (to: string, data: string) =>
+    invoke<void>('share_signal_send', { to, data }),
+  shareSignalStatus: () => invoke<ShareSignalStatusDto>('share_signal_status'),
+  shareSignalStop: () => invoke<void>('share_signal_stop'),
   shareAudioStart: () => invoke<{ sampleRate: number; channels: number }>('share_audio_start'),
   shareAudioRead: (maxFrames: number) =>
     invoke<ArrayBuffer>('share_audio_read', { maxFrames }),

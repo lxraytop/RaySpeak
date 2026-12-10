@@ -9,8 +9,6 @@ mod audio_volc;
 mod micdiag;
 mod share;
 
-pub use share::easytier::helper_main as share_helper_main;
-
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 use md5::{Digest as _, Md5};
 use serde::Serialize;
@@ -470,10 +468,11 @@ async fn fetch_channel_quality(client: &Client) -> HashMap<u64, u32> {
     quality
 }
 
-fn attach_handlers(client: &Client, app: &AppHandle, bridge: Arc<Bridge>) {
-    let text_app = app.clone();
+fn attach_handlers(client: &Client, app: &AppHandle, bridge: Arc<Bridge>) {    let text_app = app.clone();
     client.on_text_message(Arc::new(move |event| {
         if let Event::TextMessage(message) = event {
+            // 屏幕共享的信令已经走独立的 WebSocket，聊天通道里不该再出现任何
+            // 共享控制帧。旧版本曾把分片塞进聊天消息，导致超大 SDP 被服务器截断。
             let _ = text_app.emit(
                 "ts://message",
                 serde_json::json!({
@@ -638,6 +637,7 @@ fn spawn_snapshot_loop(app: AppHandle, bridge: Arc<Bridge>, generation: u64) {
             let quality = bridge.channel_quality.lock().unwrap().clone();
             let self_clid = bridge.self_clid.load(Ordering::Relaxed);
             let dto = build_snapshot(&snapshot, groups, self_clid, &quality);
+            // 每次快照都同步一次控制面成员表（内部只在内容变化时广播）。
             let json = serde_json::to_string(&dto).unwrap_or_default();
             let changed = {
                 let mut last = bridge.last_snapshot.lock().unwrap();
@@ -771,47 +771,11 @@ async fn connect_server(
     .await
 }
 
-#[tauri::command]
-async fn disconnect_server(state: State<'_, Arc<Bridge>>) -> Result<(), String> {
-    let bridge = state.inner().clone();
-    bridge.generation.fetch_add(1, Ordering::SeqCst);
-    bridge.voice_enabled.store(false, Ordering::Relaxed);
-    bridge.permissions.lock().unwrap().take();
-    if let Some(engine) = bridge.audio.lock().unwrap().clone() {
-        engine.set_client(None);
-    }
-    if let Some(client) = bridge.client.lock().unwrap().take() {
-        spawn_disconnect(client);
-    }
-    Ok(())
-}
-
-fn spawn_disconnect(client: Arc<Client>) {
-    std::thread::spawn(move || {
-        if let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-        {
-            let _ = runtime.block_on(client.disconnect());
-        }
-    });
-}
-
-#[tauri::command]
-fn get_snapshot(state: State<'_, Arc<Bridge>>) -> Result<SnapshotDto, String> {
-    let bridge = state.inner();
-    let client = get_client(bridge)?;
-    let snapshot = client
-        .directory_snapshot()
-        .ok_or_else(|| "频道目录尚未就绪".to_string())?;
-    Ok(build_snapshot(
-        &snapshot,
-        bridge.groups.lock().unwrap().clone(),
-        bridge.self_clid.load(Ordering::Relaxed),
-        &bridge.channel_quality.lock().unwrap().clone(),
-    ))
-}
-
+/// 把一条屏幕共享信令送到对端。
+///
+/// 控制面复用 TeamSpeak 的文本通道：`to = "*"` 走当前频道广播（会话通告、
+/// 暂停、结束），否则是一对一私有消息（SDP / ICE / 加入应答）。单条信令按
+/// `share::link` 的规则切片，逐片发送；接收侧在同一模块里重组。
 #[tauri::command]
 async fn refresh_directory(state: State<'_, Arc<Bridge>>) -> Result<SnapshotDto, String> {
     let bridge = state.inner().clone();
@@ -1280,6 +1244,48 @@ async fn get_my_permissions(state: State<'_, Arc<Bridge>>) -> Result<Vec<String>
     })
     .await
 }
+
+#[tauri::command]
+async fn disconnect_server(state: State<'_, Arc<Bridge>>) -> Result<(), String> {
+    let bridge = state.inner().clone();
+    bridge.generation.fetch_add(1, Ordering::SeqCst);
+    bridge.voice_enabled.store(false, Ordering::Relaxed);
+    bridge.permissions.lock().unwrap().take();
+    if let Some(engine) = bridge.audio.lock().unwrap().clone() {
+        engine.set_client(None);
+    }
+    if let Some(client) = bridge.client.lock().unwrap().take() {
+        spawn_disconnect(client);
+    }
+    Ok(())
+}
+
+fn spawn_disconnect(client: Arc<Client>) {
+    std::thread::spawn(move || {
+        if let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+        {
+            let _ = runtime.block_on(client.disconnect());
+        }
+    });
+}
+
+#[tauri::command]
+fn get_snapshot(state: State<'_, Arc<Bridge>>) -> Result<SnapshotDto, String> {
+    let bridge = state.inner();
+    let client = get_client(bridge)?;
+    let snapshot = client
+        .directory_snapshot()
+        .ok_or_else(|| "频道目录尚未就绪".to_string())?;
+    Ok(build_snapshot(
+        &snapshot,
+        bridge.groups.lock().unwrap().clone(),
+        bridge.self_clid.load(Ordering::Relaxed),
+        &bridge.channel_quality.lock().unwrap().clone(),
+    ))
+}
+
 
 #[tauri::command]
 async fn get_stats(state: State<'_, Arc<Bridge>>) -> Result<StatsDto, String> {
@@ -1793,6 +1799,66 @@ fn audio_stats(state: State<'_, Arc<Bridge>>) -> audio::AudioStats {
         .unwrap_or_default()
 }
 
+/// 可共享的应用：只列当前正在出声的音频会话（含进程名）。
+#[tauri::command]
+async fn app_share_targets(
+    state: State<'_, Arc<Bridge>>,
+) -> Result<Vec<audio::appshare::AppTarget>, String> {
+    let service = state
+        .inner()
+        .audio
+        .lock()
+        .unwrap()
+        .clone()
+        .ok_or_else(|| "音频服务未启动".to_string())?;
+    tauri::async_runtime::spawn_blocking(move || service.share_targets())
+        .await
+        .map_err(|error| format!("枚举应用失败：{error}"))?
+}
+
+/// 开始共享应用音频。`pid = null` 表示整个系统（排除 RaySpeak 自身）。
+#[tauri::command]
+fn app_share_start(
+    state: State<'_, Arc<Bridge>>,
+    pid: Option<u32>,
+    name: String,
+) -> Result<(), String> {
+    let service = state
+        .inner()
+        .audio
+        .lock()
+        .unwrap()
+        .clone()
+        .ok_or_else(|| "音频服务未启动".to_string())?;
+    service.start_share(pid, name)
+}
+
+#[tauri::command]
+fn app_share_stop(state: State<'_, Arc<Bridge>>) {
+    if let Some(service) = state.inner().audio.lock().unwrap().clone() {
+        service.stop_share();
+    }
+}
+
+#[tauri::command]
+fn app_share_set_volume(state: State<'_, Arc<Bridge>>, volume: f32) {
+    if let Some(service) = state.inner().audio.lock().unwrap().clone() {
+        service.set_share_volume(volume);
+    }
+}
+
+#[tauri::command]
+fn app_share_status(state: State<'_, Arc<Bridge>>) -> audio::appshare::AppShareStatus {
+    state
+        .inner()
+        .audio
+        .lock()
+        .unwrap()
+        .as_ref()
+        .map(|service| service.share_status())
+        .unwrap_or_default()
+}
+
 #[tauri::command]
 fn send_voice_data(
     state: State<'_, Arc<Bridge>>,
@@ -1998,27 +2064,21 @@ pub fn run() {
             audio_set_ptt,
             audio_set_monitor,
             audio_stats,
+            app_share_targets,
+            app_share_start,
+            app_share_stop,
+            app_share_set_volume,
+            app_share_status,
             probe_mic_devices,
             send_voice_data,
             set_audio_state,
             set_away,
             send_plugin_command_backend,
-            share::share_network_start,
-            share::share_network_stop,
-            share::share_network_status,
-            share::share_network_logs,
-            share::share_probe_nodes,
-            share::share_probe_node,
-            share::share_node_options,
-            share::share_peers,
-            share::share_send_signal,
-            share::share_connect_peer,
-            share::share_ice_servers,
-            share::share_capture_sources,
-            share::share_capture_start,
-            share::share_capture_frame,
-            share::share_capture_stats,
-            share::share_capture_stop,
+            share::share_logs,
+            share::signal::share_signal_start,
+            share::signal::share_signal_send,
+            share::signal::share_signal_status,
+            share::signal::share_signal_stop,
             share::share_audio_start,
             share::share_audio_read,
             share::share_audio_stop

@@ -106,7 +106,7 @@ import {
   RoomSettingsModal,
 } from './components/CapabilityModals'
 import { ScreenSharePage } from './components/ScreenSharePage'
-import { screenShare } from './screenShare'
+import { share } from './share'
 import type { ShareInvite } from './screenShareInvite'
 import { SettingsPage, type SettingsSection } from './components/SettingsPage'
 
@@ -528,22 +528,34 @@ export default function App() {
   const notify = useCallback((message: string) => setToast(message), [])
 
   const [shareActive, setShareActive] = useState(false)
+  // 别人正在共享的会话数（来自共享网络内的 share-start）。语音页与左侧导航
+  // 靠它提示「有人在共享」，不用先点进共享页才知道。
+  const [remoteShares, setRemoteShares] = useState(0)
+
+  // 控制面状态是全局的：不打开共享页也要跟踪，否则语音页的「有人在共享」徽标
+  // 和频道成员变化都不会更新。init 是幂等的。
+  useEffect(() => {
+    void share.init()
+  }, [])
 
   useEffect(
     () =>
-      screenShare.subscribe(() => {
-        const snapshot = screenShare.getSnapshot()
-        const active = Boolean(snapshot.sharing || snapshot.viewing)
+      share.subscribe(() => {
+        const active = share.active
         setShareActive((previous) => (previous === active ? previous : active))
+        const remote = share.remoteCount
+        setRemoteShares((previous) => (previous === remote ? previous : remote))
       }),
     [],
   )
 
   useEffect(() => {
     if (connected || !isTauri) return
-    if (screenShare.getSnapshot().phase === 'online') {
-      void screenShare.stopNetwork()
-    }
+    // 控制面依赖 TeamSpeak 连接：断线时 Rust 侧会广播 `offline`，
+    // 共享与观看由 share 单例自行收尾，这里不再额外调用。
+    const snapshot = share.getSnapshot()
+    if (snapshot.host.session) void share.stopShare(true)
+    if (snapshot.viewer.sid) void share.stopWatching()
   }, [connected])
 
   const updateSettings = useCallback((patch: Partial<Settings>) => {
@@ -1511,15 +1523,13 @@ export default function App() {
   const [shareInvite, setShareInvite] = useState<ShareInvite | null>(null)
   const clearShareInvite = useCallback(() => setShareInvite(null), [])
 
-  // 屏幕共享邀请码：切到邀请里的频道，并把 PIN / 中继节点交给共享页。
-  // 频道不存在（不同服务器或已删除）时不静默失败。
+  // 屏幕共享邀请码：房间由房主自己的信令服务承载，不再依赖 TeamSpeak 频道。
+  // 直接打开共享页，由页面按码里的地址加入房间（跨网络也能用）。
   const acceptShareInvite = (invite: ShareInvite) => {
-    const channel = channels.find((item) => item.id === invite.channelId)
-    if (!channel) {
-      notify('邀请码里的频道不在当前服务器，请确认你和好友在同一个服务器')
+    if (!invite.url || !invite.room) {
+      notify('邀请码不完整，请让好友重新复制')
       return
     }
-    joinChannel(channel.id)
     setPage('share')
     setShareInvite(invite)
   }
@@ -2225,6 +2235,24 @@ export default function App() {
     }
   }, [markSelfTalking])
 
+  // 应用音频共享的后排错误（采集线程中途退出、目标被独占）不走命令返回值。
+  // 语音条与设置页各自的 hook 只在挂载时提示，这里再兜一层全局 toast。
+  useEffect(() => {
+    if (!isTauri) return
+    let off: (() => void) | undefined
+    let disposed = false
+    void listenEvent<{ state: string; message?: string }>('ts://app-share', (event) => {
+      if (event.state === 'error' && event.message) notify(event.message)
+    }).then((remove) => {
+      if (disposed) remove()
+      else off = remove
+    })
+    return () => {
+      disposed = true
+      off?.()
+    }
+  }, [notify])
+
   useEffect(() => {
     if (!isTauri) return
     let off: (() => void) | undefined
@@ -2659,7 +2687,7 @@ export default function App() {
           selfStatus={settings.dnd ? 'busy' : settings.presenceStatus}
           unreadCount={Object.values(unread).reduce((total, value) => total + value, 0)}
           activeTab={page}
-          liveShare={shareActive}
+          liveShare={shareActive || remoteShares > 0}
           onToggleMute={toggleMute}
           onToggleDeafen={toggleDeafen}
           onNavigate={(tab) => {
@@ -2702,11 +2730,10 @@ export default function App() {
             nickname={userName}
             connected={connected}
             demoMode={demoMode}
-            settings={settings}
             invite={shareInvite}
-            onChangeSettings={updateSettings}
             onJoinInvite={acceptShareInvite}
             onInviteApplied={clearShareInvite}
+            onAnnounceShare={sendMessage}
             onToast={notify}
           />
         ) : (
@@ -2779,7 +2806,8 @@ export default function App() {
 
                   <button className="ghost-btn" onClick={() => setPage('share')}>
                     <MonitorUp size={14} strokeWidth={1.9} />
-                    共享
+                    {remoteShares > 0 ? `${remoteShares} 个共享` : '共享'}
+                    {remoteShares > 0 && <span className="share-dot" />}
                   </button>
                   <div className="presence-wrap">
                     <button
@@ -2873,6 +2901,7 @@ export default function App() {
                       onSend={sendMessage}
                       onMore={() => setModal('queue')}
                       onSelectClient={openProfile}
+                      onShareInvite={acceptShareInvite}
                     />
                   </div>
                 ) : (
@@ -2895,6 +2924,7 @@ export default function App() {
                       onSend={sendMessage}
                       onMore={() => setModal('queue')}
                       onSelectClient={openProfile}
+                      onShareInvite={acceptShareInvite}
                     />
                   </div>
                 )}
@@ -2913,7 +2943,10 @@ export default function App() {
                 codecLabel={`${settings.musicMode ? 'Opus Music' : 'Opus'} · ${
                   settings.bitrate
                 }kbps · ${connected ? `${latency}ms` : '--'}`}
-                layout={settings.layout}
+                demoMode={demoMode}
+                appShareVolume={settings.appShareVolume}
+                onAppShareVolume={(value) => updateSettings({ appShareVolume: value })}
+                onToast={notify}
                 profiles={settings.audioProfiles}
                 activeProfileId={settings.activeProfileId}
                 onProfile={(id) => {
@@ -2924,7 +2957,6 @@ export default function App() {
                 onToggleDeafen={toggleDeafen}
                 onOpenSettings={() => openSettings('audio')}
                 onToggleConnection={toggleConnection}
-                onLayout={setLayout}
               />
             </main>
           </>

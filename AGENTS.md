@@ -18,7 +18,8 @@ RaySpeak 是一个 Windows 桌面 TeamSpeak 3 第三方客户端：
 头像与联系人目录本地持久化、**可切换的音频配置档**、**火山 veRTC 内部采集 + 本地
 RNNoise 降噪（麦克风只由 Rust 独占，降噪/门控/编码/发包统一在 Rust）**、
 麦克风诊断（`--mic-diag` / `--mic-scan` / `--audio-status` / `--ans-probe`）、
-**屏幕共享独立页面（EasyTier 组网 + 原生 WGC 采集 + WebRTC，不经 TeamSpeak 服务器）**。
+**屏幕共享独立页面（TeamSpeak 服务端信令 / 可选自建中继 + 原生 WGC 采集 + WebRTC P2P）**、
+**应用音频共享（WASAPI 进程回环混入语音上行，单流发送）**。
 
 「共享」与「文件」的房间入口当前**暂时隐藏**（命令、弹窗与设置项都还在），
 恢复时只需在 `App.tsx` 的 `room-actions` 里放回按钮。
@@ -34,8 +35,7 @@ RNNoise 降噪（麦克风只由 Rust 独占，降噪/门控/编码/发包统一
 4. **不伪造服务器能力**：协议做不到的功能不要伪装成真实数据。
    做不到时明确降级或标注为本地能力。
 5. **不提交生成物与测试残留**：`node_modules/`、`dist/`、`src-tauri/target/`、
-   `src-tauri/resources/easytier/`、`.shots/`、临时 CDP 脚本、测试截图、
-   `ws` 临时依赖都不要进 Git。
+   `.shots/`、临时 CDP 脚本、测试截图、临时 `ws` 依赖都不要进 Git。
 6. **协议相关改动先读 `src-tauri/vendor/tsclient-rs/`**：这是打过补丁的副本，
    升级 crate 后必须重新应用补丁，见 `docs/DEVELOPMENT.md`。
 
@@ -45,7 +45,6 @@ RNNoise 降噪（麦克风只由 Rust 独占，降噪/门控/编码/发包统一
 npm install
 npm run dev         # 浏览器演示模式（不连服务器）
 npm run typecheck   # 每次改 TS 必跑
-npm run easytier:fetch # 下载并校验屏幕共享用的 EasyTier 内核（首次构建前执行）
 npm run volc:fetch     # 拉取并校验音频用的火山 veRTC SDK（首次构建前执行，不入库）
 npm run app:dev     # Tauri 开发窗口
 npm run app:build   # 生产构建 + NSIS 安装包
@@ -98,7 +97,14 @@ src/
   utils/live.ts        后端 DTO → 前端模型；组/频道/客户端映射
   utils/icons.ts       频道图标、组图标 data URL 注册表
   utils/tsText.tsx     TS 格式文本解析（[b]/[color]/[cspacer] 等）
-  screenShare.ts       屏幕共享服务：WebRTC、原生帧泵、信令收发（单例）
+  share/               屏幕共享会话（单例 share）
+    index.ts           房间/成员/信令转发/共享列表
+    host.ts            共享者状态机：phase、帧泵、暂停、切换来源、观众连接
+    viewer.ts          观看者状态机：joining/needs-play/playing/paused/ended/error
+    failure.ts         失败分类：scope/reason|消息 → code + 排障清单
+    quality.ts         画质预设、码率估算、网络评估
+    status.ts          状态 → 灯（tone + 文案）
+  components/share/    状态灯、来源选择器、舞台、工具栏、设置面板、失败帮助
   components/          UI 组件（登录、频道树、成员卡、聊天、联系人、设置、屏幕共享…）
   styles.css           全部样式（主题通过 CSS 变量与 data-* 属性切换）
 
@@ -107,7 +113,7 @@ src-tauri/
   src/audio/           采集服务：capture（volc/webview）、process、gate、encode、stats
   src/audio_volc.rs    veRTC DLL 定位与 libloading/shim 声明
   src/micdiag.rs       --mic-diag / --mic-scan（走 veRTC 采集）
-  src/share/           屏幕共享：房间派生、EasyTier 生命周期、STUN、信令 mesh、WGC 采集
+  src/share/           屏幕共享：控制面（服务端信令分片）、房间成员、WGC/WASAPI 采集
   shim/volc_audio.cc   veRTC 内部采集的 C++ 薄封装（不带 SDK 时不编译）
   volc-sdk/            编译期头文件/导入库（npm run volc:fetch 生成，不入库）
   vendor/tsclient-rs/  带最小补丁的 tsclient-rs 0.2.7（见下）
@@ -237,52 +243,39 @@ TeamSpeak 服务器
     把服务器简介回填到设置，再以它为基线做 900ms 防抖推送；
     不要在 `clients` 快照里做防抖（每 650ms 会重置计时器）。
 
-21. **屏幕共享不是 TS 协议功能**：媒体与信令都走 EasyTier 虚拟网，房间密钥由
-    `SERVER_ADDR + 频道 ID` 在 Rust 本地派生。不要把服务器地址、虚拟网 secret 或
-    EasyTier 日志原样返回前端；新增共享设置时也不要落盘 PIN。
-    注意 `easytier-core` 启动时会把**整份 TOML 配置连 `network_secret` 一起**打进
-    info 日志，`easytier.rs` 的 `redact()` 必须继续过滤这些行（有单测守着）；
-    新增任何「把 EasyTier 日志带给前端」的路径都要先过 `redact()`。
-    日志还经过两级降噪：`is_benign_noise()` 丢弃断开的虚拟网卡与 RPC 探活噪声，
-    `RepeatFilter` 把 3 秒内正文相同的连续日志折叠成「×N」（`send_msg has error
-    errs=[RouteError(None)]` 是节点重连时的正常刷屏）；不要把这两层删掉。
-22. **EasyTier 由提权 helper 启动**：`runas` 拉起同一个 exe 的 `--share-helper`
-    模式（见 `src-tauri/src/share/easytier.rs`），helper 再启动 easytier-core。
-    不要改成从普通权限进程直接 `Command::new(easytier-core)`，那样创建不了 TUN；
-    也不要把 helper 的 token 写进日志。资源目录用 `npm run easytier:fetch` 生成，不入库。
-    **所有控制台子进程都必须 `CREATE_NO_WINDOW`**：release 构建没有控制台，
-    漏掉一个（典型是每 3 秒一次的 `easytier-cli`）就会周期性弹出终端窗口；
-    调试构建的 helper 还要 `FreeConsole()`。
-23. **屏幕采集走原生 WGC（`windows-capture`）**，不弹 WebView2 选屏器。
+21. **屏幕共享的控制面复用 TeamSpeak 连接**：`share/link.rs` 把一条 JSON 信令按
+    512 字节切片、base64url 编码后塞进文本消息，接收侧用同一前缀 `RSSIG1|` 重组。
+    `attach_handlers` 里的 `on_text_message` 命中标记就交给控制面并**直接 return**，
+    不发给前端聊天层；新增共享功能也必须在 `RSSIG1|` 命名空间内，否则会污染聊天记录。
+    不要把 SDP 直接当一条消息发——服务器文本上限各站不同，超过就被截断。
+22. **控制面有两种提供方，房间身份必须跟着切**：`provider=server` 走 TeamSpeak，
+    `provider=relay` 走自建 WebSocket 中继（`src/share/relay.ts` + `server/share-relay/`）。
+    切换提供方要结束正在进行的共享与观看（房间变了，旧会话没有意义），
+    见 `share/index.ts` 的 `setProvider`。中继只转发 `payload` 字符串，不解析 SDP。
+23. **媒体面仍然是 WebRTC P2P，没有 TUN、没有提权**：旧实现里的 EasyTier 组网、
+    本地 STUN、信令 mesh、`--share-helper` 提权入口**已经全部删除**，不要再加回来。
+    直连靠 STUN，打洞失败用可选的 TURN 兜底（`src/share/config.ts` 的 `ice`），
+    判断链路类型用 `encode.ts` 的 `pathOf`（candidate 是 relay 就算中继）。
+24. **会话状态只有一个所有者**：Rust 只维护「控制面成员 + 采集会话」，谁在共享、
+    谁在看、暂停与否全在前端 `host.ts` / `viewer.ts`。不要在 Rust 里再存一份共享
+    状态，否则断线重连时两份状态一定对不上（旧的 EasyTier mesh 就是这么坏的）。
+25. **屏幕采集走原生 WGC（`windows-capture`）**，不弹 WebView2 选屏器。
     单元测试构建使用 `capture_stub.rs`，因为测试二进制没有应用清单，
     链接 `TaskDialogIndirect`（comctl32 v6）会在加载阶段以 0xC0000139 退出。
     改采集模块时要同步维护 stub 的公开接口。
-24. **本机 STUN 不能删**：WebView2 会把 host candidate 混淆成 mDNS `.local`，
-    只有绑定虚拟 IP 的 STUN 能让 Chromium 拿到 EasyTier 地址（`share_ice_servers`）。
-25. **信令 mesh 的重复连接按 peer id 收敛**（`signal.rs`）：双方同时拨号时，
-    必须保留「较小 peer id 发起」的那条；不要退回「先到先得」，否则两个连接会
-    互相关闭并反复重连。断开清理要比较 `Arc::ptr_eq`，避免误删新连接。
-26. **共享网络/采集的启动要串行且带代次**（`share/mod.rs`）：`share_network_start` /
-    `share_capture_start` 各持一把异步锁，并在每个 await 后比较 `generation`；
-    stop 先递增代次再关已有对象。少了这套守卫，「启动中点停止」或「连点两次开始」
-    会遗留第二个提权 helper（孤儿 easytier-core + TUN）或第二个 WGC 采集线程。
-    前端取帧循环同理带 `captureGeneration`，停止共享后旧循环必须自己退出。
-27. **转发给前端的信令 `from` 只取握手中的 peer id**，不要改成信任消息里自报的
-    `from`（同房间成员即可冒充别人发 SDP）；helper 停止时必须先 abort 日志转发
-    任务，否则它收尾时的 `exit` 事件会把刚重启好的共享网络误判成离线。
-28. **公共中继节点会掉线，禁止再写死单一节点**：`share/nodes.rs` 的 `CATALOG` 是
-    候选池（当前 20 个，含社区列表补入的 tcp/udp/ws/wss 节点）。**测速只在用户点
-    「测速」时进行**：进入共享页不自动探测，`share_network_start` 内部也不探测，
-    节点顺序由前端缓存（`rayspeak.shareNodes.v1`）经 `peers` 传入，
-    `collect_peers` 把用户选择排第一并补齐兜底；不要再把 `probe_catalog` 塞回启动流程。
-    内置目录由 `share_node_options` 静态返回，节点列表常驻、未测速也可选；
-    单行测速走 `share_probe_node`，只能测一个内置 id 或自定义 URI。
-    支持自定义节点（URI 本身即 id，后端用 `parse_uri` 再校验），邀请码的 `nuri`
-    可携带自定义节点，但仍**绝不能**包含服务器地址或虚拟网 secret。
-    设置页「屏幕共享网络」的常用项是连接方式（`--p2p-only` / `--disable-p2p`）
-    与画质优先（`degradationPreference`）；路由/MTU/压缩/日志在高级折叠里，
-    全部经 `NetworkOptions` 白名单校验后才拼进 `easytier-core` 参数，
-    不要接受任意命令行；默认日志级别是 `warn`，避免每秒 INFO 把诊断面板刷满。
+26. **控制面/采集的启动要串行且带代次**（`share/mod.rs`）：`share_capture_start`
+    持一把异步锁，并在每个 await 后比较 `capture_generation`；前端 Host 的帧泵与
+    观看都带自己的 generation。少了这套守卫，「启动中点停止」会留下第二个 WGC
+    采集线程或第二个 PeerConnection。
+27. **观众准入在本机判定**：容量（`maxViewers`，默认 20）、房间 PIN、是否仍在共享，
+    都在 `host.ts` 的 `handleHello` 里检查，拒绝要回 `deny` + 稳定代码
+    （`session/full` / `session/pin` / `session/gone`），前端据此显示排障清单。
+    不要靠「静默不响应」来拒绝——那会让观众一直卡在 joining。
+28. **房间身份与邀请码**：房间 = `sha256(服务器地址 + 频道)` 的前 6 字节，只在 Rust
+    计算，可以展示但不可逆。邀请码是 `RS2.` 开头的 base64（频道 + PIN + 可选中继
+    地址），**不得**包含服务器地址、房间密钥或任何凭据；PIN 是防误入的软门槛，
+    不是安全边界（明文随 hello 发给共享者，真正的加密由 DTLS-SRTP 负责）。
+
 29. **真实频道 id 是纯数字，不是 `c<id>`**：后端 `ChannelDto.id` 来自
     `channel.id.to_string()`（`c` 前缀只用于**组** id）；`join_channel` 也直接
     `parse::<u64>()`。共享页曾按 `c12` 解析，导致真实频道永远显示「不是真实语音
@@ -325,15 +318,95 @@ TeamSpeak 服务器
     WGC 对被最小化窗口不产帧：`IsIconic` 必须继续上报（前端据此显示「已最小化」
     警告），不要用「最后收到帧的时间」猜停帧原因。
 
+33. **应用音频共享（`audio/appshare/`）是「混音」，不是第二条语音流**：一个连接只有
+    一路 `send_voice`，所以应用音频在下混成单声道后，于**处理链之后、门控之前**
+    混进麦克风帧（这样音乐不会被 RNNoise/DFN 和高通削掉）。不要改成「另开一个客户端
+    连接发音乐」——那需要第二条身份和服务器权限。
+    - 门控用 `VoiceGate::set_force(true)` 常开：音乐是连续信号，走 VAD 会一顿一顿。
+    - 静音语义：`input_muted` **只静音麦克风**（混音前清零麦克风样本），应用音频由
+      自己的停止按钮和音量控制；不要图省事把整条流一起停掉，否则用户没法「静音说话、
+      只放音乐」。
+    - 共享期间编码器切音乐参数（`encoder_config()`：codec 5、≥96 kb/s），停止后重建
+      回语音参数；`Encoder::new` 必须走 `encoder_config()`，别再直接用 `self.config`。
+    - 采集端必须 `PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE` + 本进程 PID
+      （全系统模式）或 `INCLUDE` + 目标 PID（单应用模式）；包含自身会把队友语音
+      再采一遍形成回声。
+    - 停止共享**不要 join** 采集线程：它最多在一次 200 ms 事件等待后自行退出，join 会
+      阻塞音频引擎线程直接造成上行断帧。`teardown()` 必须先 `stop_share()`。
+    - 需要 Win10 2004（build 19041）以上；不支持时只报错，不降级成「整个系统回环」
+      （那条路会把 RaySpeak 自己的输出一起采进去）。
+    - 回环音频与麦克风是**两套时钟**，`read_mono` 必须走 `Drift` 实时重采样
+      （插值相位 + ±0.3% 步进，死区内步进恒为 1.0）。**绝对不要**改成「丢样本」
+      「补零」「硬 clamp」——这三个都会在波形上留台阶，听感就是持续的电流声，
+      已经踩过两次（`deadband_is_sample_exact` / `starvation_holds_last_sample`
+      两个单测守着）。
+    - 混音只做线性叠加，限幅只留编码前的 `limit()`（软限幅）；人声说话时用
+      `DUCK_GAIN` 侧链闪避音乐 10 dB，否则人声和音乐一起顶在限幅器上会又闷又糊。
+    - 界面入口有两个：语音条中间的 `AppShareQuick`（目标列表/停止/音量）与设置页的
+      `AppShareCard`（详细状态/诊断），两边共用 `hooks/useAppShare.ts`，不要各写一套
+      轮询。共享音量也必须走这个 hook（`volume` 选项 → `app_share_set_volume`）：
+      只在设置页下发会导致语音条浮层拖滑杆「百分比在动、声音不变」。
+      房间布局切换只在房间头 / 设置页 / 快捷键里，顶部栏不放。
+    - 排查卡顿先看设置页的「处理耗时 / 缓冲深度」：`tickMs` 接近 20 是 CPU（降噪/编码）
+      问题，个位数则是时钟或网络；`bufferedMs` 应在 60~100 之间浮动。
+
+34. **屏幕共享的信令走独立 WebSocket，**绝对不要**再塞进 TeamSpeak 聊天消息**：
+    旧实现把 JSON 切片成 `RSSIG1|` 段塞进私聊/频道消息，服务器对每个客户端有
+    「N 条 / M 秒」的泛洪保护（默认 10 条 / 3 秒），超额消息被**静默丢弃**，而
+    `sendtextmessage` 不等回执——结果是握手永远停在「正在连接共享者」，本机日志还
+    看不出错。现在对齐 piik 的形态：
+    - 房主**自带服务端**（`src-tauri/src/share/signal.rs`）：进入共享时监听
+      `signalPort`（默认 7980），房间号来自邀请码；房主自己是房间里的本地成员，
+      不绕 localhost。观众直连 `ws://<房主IP>:<端口>`，或用 `provider=relay`
+      指向自建中继（`server/share-relay/server.mjs`，线协议完全相同）。
+    - 线协议 `{op:join|signal|roster|welcome|ping|pong|error}`，负载 `data` 是不透明
+      字符串（服务端不解析 SDP）。单帧上限 256 KB，**没有切片**，一条 offer 就是一个帧。
+    - 协商方向与 piik 一致：**共享者发 offer**（`addTransceiver(track)` →
+      `createOffer`），观众回 answer。不要再改回「观众发 recvonly offer + 共享者
+      replaceTrack 回答案」，那条路多一次方向翻转，编码参数也更容易写不进去。
+    - 房间与会话都**不依赖 TeamSpeak**：未连服务器也能共享（只有公告到聊天需要连接）。
+    排查打不通时按顺序看「房间卡片的地址/房间号 → 成员表 → 日志里的
+    `已请求加入 / 已向 X 发出 offer / 收到 offer` 这几行」，先确认两侧在同一个房间。
+
+35. **「房间就绪」只看信令阶段，不要掺角色进度**：房主开好房间后 `phase` 是
+    `listening`（不是 `ready`），此时 `host.phase` 仍是 `idle`。曾经写成
+    `ready = phase === 'ready' || (phase === 'listening' && host.phase !== 'idle')`，
+    结果房主永远拿不到 ready：采集来源不刷新、「选择画面并开始」被禁用、
+    用户看到的全是「还不能开始共享」——整个功能等于不可用。
+    正确判断是 `phase === 'ready' || phase === 'listening'`。
+    同理 `openRoom` 的复用条件也必须包含 `listening`，否则每次「开始共享」都会
+    重新 bind 端口，第二次必然 `EADDRINUSE`（`stop_inner` 之后 listener 还在
+    `accept()` 上挂着，端口没释放）。现在 `accept_loop` 用 `select!` 同时等
+    `stop` 与 `accept`，收到停止信号立刻 return 并 drop listener。
+
+36. **`RTCRtpSender.setParameters()` 必须在 `setLocalDescription()` 之后调用**：
+    协商前 sender 还没 negotiated，调用会抛 `InvalidStateError`。旧代码把它放在
+    `createOffer()` 之前，并且 `catch {}` 把异常吞了——于是 `maxBitrate` **从未生效**，
+    编码器一直用 SDP 默认的 ~2.5Mbps，1080p 的桌面内容撑不住，WebRTC 直接把编码
+    分辨率砍到 **768×480**。用户看到的「又糊又卡 + 网络带宽不足」根因就在这里，
+    而日志里**什么都看不出来**。
+    现在 `applySendParams()` 返回 `{ ok, maxBitrate, maxFramerate, error }`，
+    调用方必须把 `ok` 打进日志；`host.ts` 里顺序是
+    `addTransceiver → createOffer → setLocalDescription → applySendParams`。
+    排查画质问题先看诊断面板里有没有「发送参数：已生效 N Mbps」这一行。
+
+37. **发送帧率要贴合采集的实际交付帧率，不要写死**：`maxFramerate` 写高了，
+    编码器一直「欠帧」，pacer 队列积压会被 WebRTC 判成 `qualityLimitationReason
+    = bandwidth`（界面显示「网络带宽不足」，与真实带宽无关）；写低了又白白丢帧。
+    现在 `resolveSendFps(quality, measuredFps)` 按主循环统计的交付帧率自适应
+    （留 10% 余量），`host.adaptSendFps()` 在帧率变化超过 5fps 时重新下发，
+    最多调 4 次防止抖动。**换硬件编码前不要把这个上限改回固定值。**
+
 ## 当前状态与已知缺口
 
 已实测：空密码登录、频道顺序、消息收发（频道/私聊）、左右气泡、ray 深链（含 OS 唤起）、
 头像下载与上传/删除、服务器卡片、组图标、右键菜单、exe 图标。
 
-屏幕共享已实现：独立页面、EasyTier 公共节点组网（20 个候选，支持 tcp/udp/ws/wss）、
-原生 WGC 采集、WebRTC 收发、同频道自动发现、可选 PIN、手动虚拟 IP 兜底、画质设置、
-全屏观看、最小化窗口警告与**可选系统声音（进程回环，排除 RaySpeak 自身）**。
-**尚未完成双机 + 真实服务器的人工验收**，也不支持多人中转树。
+屏幕共享已实现：独立页面、TeamSpeak 服务端信令（私聊单播 + 频道广播、分片重组）、
+可选自建中继（零依赖 Node 参考实现 + 自测脚本）、原生 WGC 采集、WebRTC P2P（STUN/TURN）、
+同频道自动发现、观众准入上限与房间 PIN、画质档位与热更新、全屏观看、
+**可选系统声音（进程回环，排除 RaySpeak 自身）**。
+**尚未完成双机 + 真实服务器的人工验收**；跨 NAT 打洞失败时依赖用户自备 TURN。
 
 已知限制/可继续做的工作见 [docs/ROADMAP.md](docs/ROADMAP.md)。
 其中重要的有：离线联系人头像不持久化、历史消息头像不会动态补全、
@@ -344,7 +417,6 @@ vendor 补丁需要随 crate 升级维护、屏幕共享无中继树。
 
 ```bash
 npm run typecheck
-npm run easytier:fetch   # 首次构建/打包前
 npm run volc:fetch       # 首次构建/打包前（veRTC 采集 SDK）
 cd src-tauri && cargo test --lib && cargo check
 npm run app:build
@@ -352,7 +424,7 @@ npm run app:build
 
 - 搜索并确认界面/错误/日志中没有真实服务器地址或解析后主机
 - 确认没有新增临时脚本、截图、`ws` 依赖
-- 涉及协议行为时更新 `docs/PROTOCOL.md`
+- 涉及协议行为时更新 `docs/PROTOCOL.md`；改共享信令时同时更新 `docs/SCREEN_SHARE.md`
 - 涉及架构/状态流时更新 `docs/ARCHITECTURE.md`
 - 改 UI 后至少在 `npm run dev` 演示模式检查，并在可能时用真实窗口验证
 
@@ -363,6 +435,8 @@ npm run app:build
 - [docs/PROTOCOL.md](docs/PROTOCOL.md) — TeamSpeak 命令/事件与补丁说明
 - [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md) — 构建、调试、打包、维护流程
 - [docs/PACKAGING.md](docs/PACKAGING.md) — 打包步骤、工具链依赖与常见报错
-- [docs/SCREEN_SHARE.md](docs/SCREEN_SHARE.md) — 屏幕共享：EasyTier 组网、信令、采集与限制
+- [docs/SCREEN_SHARE.md](docs/SCREEN_SHARE.md) — 屏幕共享：控制面、媒体面、采集与限制
+- [docs/SHARE_RELAY.md](docs/SHARE_RELAY.md) — 自建中继：线上协议与部署
+- [docs/APP_AUDIO_SHARE.md](docs/APP_AUDIO_SHARE.md) — 应用音频共享：进程回环、混音、编码与验证
 - [docs/ROADMAP.md](docs/ROADMAP.md) — 已知缺口与建议任务
 - [docs/CHANGELOG.md](docs/CHANGELOG.md) — 变更记录（按批次：功能、协议修复、验证记录）

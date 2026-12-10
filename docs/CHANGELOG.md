@@ -2,6 +2,48 @@
 
 记录 RaySpeak 的功能演进与协议层修正。`0.3.0` 之前的批次按分支归档；当前版本 `0.3.0`。
 
+## 未发布 · 分支 `feat/share-piik` · 屏幕共享按 Piik 拓扑重做（控制面 / 媒体面分离）
+
+参考 `_ref_piik` 的设计，把共享从「EasyTier 虚拟组网 + 自建信令 mesh」整体换成
+「控制面复用 TeamSpeak 连接或自建中继 + WebRTC P2P 媒体面」。
+
+### 删除（不再有任何调用）
+
+- `src-tauri/src/share/easytier.rs`（1251 行，UAC helper + 内核生命周期 + 日志脱敏）
+- `src-tauri/src/share/signal.rs`（虚拟网内 TCP 信令 mesh、peer 发现）
+- `src-tauri/src/share/stun.rs`（绑定虚拟 IP 的本地 STUN）
+- `src-tauri/src/share/nodes.rs`（20 个公共中继节点目录与测速）
+- `scripts/fetch-easytier.mjs`、`npm run easytier:fetch`、`.gitignore` 里的资源目录、
+  `tauri.conf.json` 的 `resources/easytier/*`、`main.rs` 的 `--share-helper` 分支、
+  `share_helper_stop` 命令与 `share_helper_main` 导出
+- 设置模型里的 `shareNetwork`（transport / routeMode / MTU / compression /
+  multiRelay / relayForeign / logLevel / customNodes）与设置页对应的整块 UI
+
+### 新增
+
+- `src-tauri/src/share/link.rs`：信令分片（512 字节/片，base64url）、按「发送者 + 分片 id」
+  重组、20 秒 TTL、每秒 40 条限流、`RSSIG1|` 前缀识别（命中即不进聊天记录）
+- `src-tauri/src/share/mod.rs`：房间派生（`sha256(server + channel)` 前 6 字节）、
+  频道成员同步（来自目录快照，只算 `client_type=0`）、控制面状态事件 `ts://share-link`、
+  采集/音频命令与代次守卫
+- `lib.rs`：`share_send_signal`（按目标选择私有/频道消息，逐片发送）、
+  文本事件拦截（信令优先于聊天）、每次快照同步成员表、断开时收尾控制面
+- 前端 `src/share/`：`config.ts`（提供方/中继/ICE/画质，独立 store）、
+  `relay.ts`（WebSocket 客户端，心跳 + 指数退避重连 + 连通性探测）、
+  `link.ts`（两种提供方的统一门面）、`encode.ts`（编解码优先级、码率热更新、
+  `getStats` 采样与链路类型判定）、`signals.ts`（v2 会话协议，含 hello/welcome/deny/
+  probe）、`host.ts` / `viewer.ts`（重写状态机，含观众准入与最多 3 次重连）
+- `server/share-relay/`：零依赖 Node WebSocket 中继（RFC6455 手写实现）+ 自测脚本
+- `docs/SHARE_RELAY.md`（协议与部署）、`docs/SCREEN_SHARE.md` 全文重写
+
+### 行为变化
+
+- 共享不再需要管理员权限、不创建虚拟网卡、不下载额外内核
+- 邀请码版本改为 `RS2.`：频道 + PIN +（可选）自建中继地址，不含节点 URI
+- 房间成员来自 TeamSpeak 快照：切频道/掉线会立刻收尾共享与观看
+- 观众准入在本机判定：容量（默认 20）、PIN、会话是否仍在
+- 媒体链路显示直连/中继（按 candidate 类型），失败有稳定代码与排障清单
+
 ## 未发布 · 分支 `feat/audio-rewrite` · 音频子系统重构（火山 veRTC + 统一管线）
 
 按 `TASK-audio-rewrite.md` 推翻原有三套采集，改为「一个 Rust 采集服务 + 前端只播放」。

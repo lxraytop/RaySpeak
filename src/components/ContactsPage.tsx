@@ -397,7 +397,7 @@ export function ContactsPage({
                           <div className="msg-share-invite-body">
                             <b>屏幕共享邀请</b>
                             <span>
-                              {invite.channelName || `频道 ${invite.channelId}`}
+                              {invite.hostName ? `${invite.hostName} 的共享` : '屏幕共享'}
                               {invite.pin ? ' · 含房间 PIN' : ''}
                             </span>
                           </div>

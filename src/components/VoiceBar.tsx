@@ -1,16 +1,19 @@
 import { useEffect, useRef } from 'react'
-import { Columns2, LayoutGrid, Mic, MicOff, Settings, Volume2 } from 'lucide-react'
-import type { LayoutId } from '../types'
+import { Mic, MicOff, Settings, Volume2 } from 'lucide-react'
 import type { AudioProfile } from '../settings'
+import { AppShareQuick } from './AppShareQuick'
 
 interface Props {
   muted: boolean
   deafened: boolean
   connected: boolean
+  demoMode: boolean
   deviceName: string
   inputVolume: number
   codecLabel: string
-  layout: LayoutId
+  /** 应用音频共享音量（0..150） */
+  appShareVolume: number
+  onAppShareVolume: (value: number) => void
   profiles: AudioProfile[]
   activeProfileId: string
   onProfile: (id: string) => void
@@ -18,17 +21,19 @@ interface Props {
   onToggleDeafen: () => void
   onOpenSettings: () => void
   onToggleConnection: () => void
-  onLayout: (layout: LayoutId) => void
+  onToast: (message: string) => void
 }
 
 export function VoiceBar({
   muted,
   deafened,
   connected,
+  demoMode,
   deviceName,
   inputVolume,
   codecLabel,
-  layout,
+  appShareVolume,
+  onAppShareVolume,
   profiles,
   activeProfileId,
   onProfile,
@@ -36,7 +41,7 @@ export function VoiceBar({
   onToggleDeafen,
   onOpenSettings,
   onToggleConnection,
-  onLayout,
+  onToast,
 }: Props) {
   const live = connected && !muted
   const barsRef = useRef<Array<HTMLElement | null>>([])
@@ -129,24 +134,14 @@ export function VoiceBar({
         )}
       </div>
 
-      <div className="vb-layout" title="切换房间布局">
-        <button
-          className={`vb-layout-btn ${layout === 'cards' ? 'active' : ''}`}
-          onClick={() => onLayout('cards')}
-          title="成员卡片布局"
-        >
-          <Columns2 size={14} strokeWidth={2} />
-          成员栏
-        </button>
-        <button
-          className={`vb-layout-btn ${layout === 'grid' ? 'active' : ''}`}
-          onClick={() => onLayout('grid')}
-          title="网格式布局"
-        >
-          <LayoutGrid size={14} strokeWidth={2} />
-          网格
-        </button>
-      </div>
+      <AppShareQuick
+        connected={connected}
+        demoMode={demoMode}
+        volume={appShareVolume}
+        onVolume={onAppShareVolume}
+        onOpenSettings={onOpenSettings}
+        onToast={onToast}
+      />
 
       <div className="vb-right">
         <span className="vb-codec">{codecLabel}</span>

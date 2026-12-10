@@ -51,6 +51,8 @@ pub struct VoiceGate {
     config: GateConfig,
     ptt: bool,
     muted: bool,
+    /// 强制开闸：应用音频共享期间必须持续发送，不能被 VAD / PTT 判定关掉。
+    force: bool,
     open: bool,
     hold_until: Option<Instant>,
     preroll: VecDeque<Vec<f32>>,
@@ -63,6 +65,7 @@ impl VoiceGate {
             config,
             ptt: false,
             muted: false,
+            force: false,
             open: false,
             hold_until: None,
             preroll: VecDeque::new(),
@@ -82,6 +85,21 @@ impl VoiceGate {
 
     pub fn set_ptt(&mut self, active: bool) {
         self.ptt = active;
+    }
+
+    /// 按键说话当前是否按下；共享应用音频时用来决定麦克风是否并入。
+    pub fn ptt_active(&self) -> bool {
+        self.ptt
+    }
+
+    /// 应用音频共享时打开：无视输入方式与 VAD，连续发送。
+    /// 只在「由开到关」的瞬间清掉 hold——引擎每 20 ms 都会调一次，
+    /// 无条件清 hold 会把 VAD 的尾音保持弄坏。
+    pub fn set_force(&mut self, active: bool) {
+        if self.force && !active {
+            self.hold_until = None;
+        }
+        self.force = active;
     }
 
     pub fn set_muted(&mut self, muted: bool) {
@@ -118,11 +136,12 @@ impl VoiceGate {
         self.level_db = 20.0 * rms.max(1e-5).log10();
 
         let wants = !self.muted
-            && match self.config.mode {
-                GateMode::PushToTalk => self.ptt,
-                GateMode::Open => true,
-                GateMode::Vad => self.level_db >= self.config.threshold_db,
-            };
+            && (self.force
+                || match self.config.mode {
+                    GateMode::PushToTalk => self.ptt,
+                    GateMode::Open => true,
+                    GateMode::Vad => self.level_db >= self.config.threshold_db,
+                });
         if wants && self.config.mode == GateMode::Vad {
             self.hold_until =
                 Some(now + Duration::from_millis(self.config.hold_ms as u64));
@@ -253,5 +272,44 @@ mod tests {
         let (open, out) = gate.apply(frame(0.5), Instant::now());
         assert!(!open);
         assert!(out.is_none());
+    }
+
+    // 应用音频共享：强制开闸无视输入方式，取消后立刻回到原判定。
+    #[test]
+    fn force_opens_gate_regardless_of_mode() {
+        let mut gate = VoiceGate::new(GateConfig {
+            mode: GateMode::PushToTalk,
+            threshold_db: -45.0,
+            hold_ms: 300,
+            preroll_frames: 0,
+        });
+        let now = Instant::now();
+        gate.set_force(true);
+        let (open, out) = gate.apply(frame(0.0), now);
+        assert!(open, "共享期间静音帧也要持续发送");
+        assert!(out.is_some());
+
+        gate.set_force(false);
+        let (open, _) = gate.apply(frame(0.0), now + Duration::from_millis(40));
+        assert!(!open, "停止共享后 PTT 没按就不该继续发");
+    }
+
+    // 引擎每 20 ms 都会调一次 set_force(false)，不能把 VAD 的尾音保持清掉。
+    #[test]
+    fn repeated_force_off_keeps_vad_hold() {
+        let mut gate = VoiceGate::new(GateConfig {
+            mode: GateMode::Vad,
+            threshold_db: -45.0,
+            hold_ms: 200,
+            preroll_frames: 0,
+        });
+        let start = Instant::now();
+        let (open, _) = gate.apply(frame(0.3), start);
+        assert!(open);
+        for step in 1..4 {
+            gate.set_force(false);
+            let (open, _) = gate.apply(frame(0.0005), start + Duration::from_millis(20 * step));
+            assert!(open, "hold 期内无论调用多少次 set_force(false) 都应保持开闸");
+        }
     }
 }

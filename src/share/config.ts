@@ -1,0 +1,180 @@
+// 共享配置：控制面提供方、自建中继、ICE、画质档位。
+//
+// 与 Piik 的对应关系：
+// - `provider=local` ↔ Piik App 自带房间服务（房主一开就监听端口，观众用邀请码连）；
+// - `provider=relay` ↔ 自建 Piik Server（这里用 `server/share-relay` 或任意实现）；
+// - `ice` ↔ Piik 的 STUN 配置（自建站点还可以给出 TURN 作为兜底）；
+// - `maxViewers` ↔ Piik 房间的观众上限（默认 20）。
+//
+// 配置独立存 localStorage（`rayspeak.share.v3`）：共享层是单例，设置页与共享页
+// 都订阅同一份配置，避免「设置页改了但共享页还在用旧值」。
+
+import { normalizeQuality } from './quality'
+import type { ShareProvider, ShareQuality } from './types'
+
+export type Degradation = 'balanced' | 'resolution' | 'framerate'
+
+export interface IceConfig {
+  /** 多个 STUN 地址，按顺序尝试 */
+  stun: string[]
+  /** 可选的 TURN（自建时用），空串表示不启用 */
+  turn: string
+  turnUser: string
+  turnPass: string
+}
+
+export interface ShareConfig {
+  provider: ShareProvider
+  /** 房主模式下信令服务监听的端口 */
+  signalPort: number
+  /** 自建中继地址，支持 ws:// wss:// https:// (自动换成 wss) */
+  relayUrl: string
+  /** 中继可选的口令；与中继服务端的 SHARE_RELAY_TOKEN 一致 */
+  relayToken: string
+  /** 中继房间名；留空则用「频道派生的房间哈希」，再兜底 public 大厅 */
+  relayRoom: string
+  maxViewers: number
+  /** 开始共享时在当前频道发一条带邀请码的聊天消息 */
+  announceInChat: boolean
+  quality: ShareQuality
+  degradation: Degradation
+  ice: IceConfig
+}
+
+const KEY = 'rayspeak.share.v3'
+
+const STUN_PRESETS = ['stun:stun.cloudflare.com:3478', 'stun:stun.l.google.com:19302']
+
+export const DEFAULT_CONFIG: ShareConfig = {
+  provider: 'local',
+  signalPort: 7980,
+  relayUrl: '',
+  relayToken: '',
+  relayRoom: '',
+  maxViewers: 20,
+  announceInChat: true,
+  quality: { resolution: 1080, frameRate: 30, bitrateMbps: 0, systemAudio: false },
+  // 默认「保分辨率」：共享的是桌面文字，掉分辨率比掉帧更伤——一糊就完全读不了。
+  // 这条同时决定 `contentHint='text'`，Chromium 会优先保住细节。
+  degradation: 'resolution',
+  ice: { stun: [...STUN_PRESETS], turn: '', turnUser: '', turnPass: '' },
+}
+
+const STUN_PATTERN = /^stuns?:[^\s/]{3,120}$/i
+const TURN_PATTERN = /^turns?:[^\s/]{3,160}$/i
+
+export function isStunUrl(value: string): boolean {
+  return STUN_PATTERN.test(value.trim())
+}
+
+export function isTurnUrl(value: string): boolean {
+  return TURN_PATTERN.test(value.trim())
+}
+
+/** 中继地址 → WebSocket 地址。用户填 https:// 时换成 wss://。 */
+export function relaySocketUrl(raw: string): string {
+  const value = raw.trim()
+  if (!value) return ''
+  if (/^wss?:\/\//i.test(value)) return value
+  if (/^https:\/\//i.test(value)) return value.replace(/^https:/i, 'wss:')
+  if (/^http:\/\//i.test(value)) return value.replace(/^http:/i, 'ws:')
+  return `wss://${value.replace(/^\/+/, '')}`
+}
+
+export function isRelayUrl(value: string): boolean {
+  const socket = relaySocketUrl(value)
+  if (!socket) return false
+  try {
+    const url = new URL(socket)
+    return url.protocol === 'ws:' || url.protocol === 'wss:'
+  } catch {
+    return false
+  }
+}
+
+function normalizeConfig(raw: unknown): ShareConfig {
+  const value = (raw ?? {}) as Partial<ShareConfig> & { ice?: Partial<IceConfig> }
+  const stun = Array.isArray(value.ice?.stun)
+    ? value.ice.stun.filter((item): item is string => typeof item === 'string' && isStunUrl(item))
+    : []
+  const turn = typeof value.ice?.turn === 'string' && isTurnUrl(value.ice.turn) ? value.ice.turn : ''
+  return {
+    provider: value.provider === 'relay' ? 'relay' : 'local',
+    signalPort: Math.min(65535, Math.max(1024, Number(value.signalPort) || 7980)),
+    relayUrl: typeof value.relayUrl === 'string' ? value.relayUrl.slice(0, 200) : '',
+    relayToken: typeof value.relayToken === 'string' ? value.relayToken.slice(0, 128) : '',
+    relayRoom: typeof value.relayRoom === 'string' ? value.relayRoom.trim().slice(0, 64) : '',
+    maxViewers: Math.min(20, Math.max(1, Number(value.maxViewers) || 20)),
+    announceInChat: value.announceInChat !== false,
+    quality: normalizeQuality(value.quality),
+    degradation:
+      value.degradation === 'balanced' || value.degradation === 'framerate'
+        ? value.degradation
+        : 'resolution',
+    ice: {
+      stun: stun.length ? stun : [...STUN_PRESETS],
+      turn,
+      turnUser: typeof value.ice?.turnUser === 'string' ? value.ice.turnUser.slice(0, 64) : '',
+      turnPass: typeof value.ice?.turnPass === 'string' ? value.ice.turnPass.slice(0, 64) : '',
+    },
+  }
+}
+
+function read(): ShareConfig {
+  // 首次运行没有存储值时，必须用 DEFAULT_CONFIG 归一化：直接 normalize(null)
+  // 会把 provider 之类的默认值丢掉（曾经因此「默认提供方」永远回落到旧值）。
+  try {
+    const raw = localStorage.getItem(KEY)
+    if (!raw) return normalizeConfig(DEFAULT_CONFIG)
+    return normalizeConfig(JSON.parse(raw))
+  } catch {
+    return normalizeConfig(DEFAULT_CONFIG)
+  }
+}
+
+let current: ShareConfig = read()
+const listeners = new Set<() => void>()
+
+export const shareConfig = {
+  get: (): ShareConfig => current,
+  subscribe(listener: () => void): () => void {
+    listeners.add(listener)
+    return () => {
+      listeners.delete(listener)
+    }
+  },
+  update(patch: Partial<ShareConfig>) {
+    const next = normalizeConfig({ ...current, ...patch })
+    current = next
+    try {
+      localStorage.setItem(KEY, JSON.stringify(next))
+    } catch {
+      /* 存储不可用时只影响下次启动 */
+    }
+    for (const listener of listeners) listener()
+  },
+  /** 设置页改画质时单独走这条，避免把整个配置对象重建 */
+  setQuality(quality: ShareQuality) {
+    shareConfig.update({ quality: normalizeQuality(quality) })
+  },
+}
+
+/** 交给 RTCPeerConnection 的 ICE 配置。TURN 为空时只返回 STUN。 */
+export function iceServers(config: ShareConfig = current): RTCIceServer[] {
+  const servers: RTCIceServer[] = []
+  for (const url of config.ice.stun) {
+    if (isStunUrl(url)) servers.push({ urls: url })
+  }
+  if (isTurnUrl(config.ice.turn)) {
+    servers.push({
+      urls: config.ice.turn,
+      username: config.ice.turnUser || undefined,
+      credential: config.ice.turnPass || undefined,
+    })
+  }
+  return servers
+}
+
+export function hasTurn(config: ShareConfig = current): boolean {
+  return isTurnUrl(config.ice.turn)
+}

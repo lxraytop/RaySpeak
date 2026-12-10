@@ -7,7 +7,6 @@
     "dev": "vite",
     "build": "vite build",
     "typecheck": "tsc --noEmit",
-    "easytier:fetch": "node scripts/fetch-easytier.mjs",
     "volc:fetch": "node scripts/volc-fetch.mjs",
     "preview": "vite preview",
     "tauri": "tauri",

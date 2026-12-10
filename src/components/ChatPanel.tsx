@@ -1,8 +1,9 @@
 import { useEffect, useRef, useState } from 'react'
-import { Activity, Send, Smile, X } from 'lucide-react'
+import { Activity, MonitorUp, Send, Smile, X } from 'lucide-react'
 import type { ChatMessage, SystemLine, VoiceChannel } from '../types'
 import { emojiList } from '../data/mock'
 import { renderTsText } from '../utils/tsText'
+import { findShareInvite, stripInviteCode, type ShareInvite } from '../screenShareInvite'
 import { Avatar } from './Avatar'
 import { GroupChip } from './memberBits'
 import { MessageText } from './MessageText'
@@ -15,6 +16,7 @@ interface Props {
   onSend: (text: string) => void
   onMore: () => void
   onSelectClient: (id: string) => void
+  onShareInvite?: (invite: ShareInvite) => void
 }
 
 export function ChatPanel({
@@ -25,6 +27,7 @@ export function ChatPanel({
   onSend,
   onMore,
   onSelectClient,
+  onShareInvite,
 }: Props) {
   const [draft, setDraft] = useState('')
   const [emojiOpen, setEmojiOpen] = useState(false)
@@ -70,29 +73,53 @@ export function ChatPanel({
       </div>
 
       <div className="chat-list" ref={listRef}>
-        {messages.map((message) => (
-          <div className={`msg ${message.self ? 'is-self' : ''}`} key={message.id}>
-            <button
-              className="msg-avatar"
-              title={`${message.author} 的资料`}
-              onClick={() => onSelectClient(message.clientId)}
-            >
-              <Avatar letter={message.letter} hue={message.hue} size={28} src={message.avatarUrl} />
-            </button>
-            <div className="msg-body">
-              <div className="msg-head">
-                <span className={`msg-author ${message.self ? 'is-self' : ''}`}>
-                  {message.author}
-                </span>
-                {message.self && selfGroups[0] && <GroupChip id={selfGroups[0]} size={13} />}
-                <span className="msg-time">{message.time}</span>
+        {messages.map((message) => {
+          const invite = onShareInvite ? findShareInvite(message.text) : null
+          return (
+            <div className={`msg ${message.self ? 'is-self' : ''}`} key={message.id}>
+              <button
+                className="msg-avatar"
+                title={`${message.author} 的资料`}
+                onClick={() => onSelectClient(message.clientId)}
+              >
+                <Avatar letter={message.letter} hue={message.hue} size={28} src={message.avatarUrl} />
+              </button>
+              <div className="msg-body">
+                <div className="msg-head">
+                  <span className={`msg-author ${message.self ? 'is-self' : ''}`}>
+                    {message.author}
+                  </span>
+                  {message.self && selfGroups[0] && <GroupChip id={selfGroups[0]} size={13} />}
+                  <span className="msg-time">{message.time}</span>
+                </div>
+                <p className="msg-text">
+                  <MessageText
+                    text={
+                      invite
+                        ? stripInviteCode(message.text) || '（屏幕共享邀请）'
+                        : message.text
+                    }
+                  />
+                </p>
+                {invite && (
+                  <div className="msg-share-invite">
+                    <MonitorUp size={15} strokeWidth={1.9} />
+                    <div className="msg-share-invite-body">
+                      <b>屏幕共享邀请</b>
+                      <span>
+                        {invite.hostName ? `${invite.hostName} 的共享` : '屏幕共享'}
+                        {invite.pin ? ' · 含房间 PIN' : ''}
+                      </span>
+                    </div>
+                    <button className="ghost-btn" onClick={() => onShareInvite?.(invite)}>
+                      加入
+                    </button>
+                  </div>
+                )}
               </div>
-              <p className="msg-text">
-                <MessageText text={message.text} />
-              </p>
             </div>
-          </div>
-        ))}
+          )
+        })}
 
         {messages.length === 0 && (
           <div className="chat-empty">

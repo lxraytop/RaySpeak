@@ -50,16 +50,20 @@
     本地音量推导
   - 静音状态通过 `clientupdate client_input_muted / client_output_muted`
     同步给服务器
+  - 应用音频共享：把其他应用（QQ 音乐 / 网易云 / 浏览器…）正在播放的声音
+    混进同一条语音上行，默认走 WASAPI 进程回环（排除 RaySpeak 自身），
+    可选「整个系统」或单个应用；与麦克风同时发送，独立音量，共享期间自动用
+    音乐编码（Opus 96 kb/s 以上），停止后恢复语音参数。需要 Windows 10 2004+，
+    详见 [docs/APP_AUDIO_SHARE.md](docs/APP_AUDIO_SHARE.md)
 - 屏幕共享（独立「共享」页，与语音互不干扰）
-  - 房间按当前频道在本地派生，同频道的 RaySpeak 用户自动组网（可选 PIN）
-  - 基于 EasyTier 公共节点建立虚拟局域网，信令与画面都不经过 TeamSpeak 服务器
-  - 内置多个社区公共节点，共享前自动测速并选延迟最低的可达节点
-  - 一键复制邀请码：好友导入后自动切到同频道、同一节点与 PIN
-  - 原生 Windows Graphics Capture 采集显示器/窗口，WebRTC 传输；支持全屏观看
+  - 控制面复用已经连通的 TeamSpeak 连接：私聊交换 SDP/ICE，频道消息通告会话
+  - 也可以切到自建中继（自带零依赖 Node 实现），共享能力完全不依赖语音服务器
+  - 媒体走 WebRTC P2P：STUN 直连，打洞失败可用自备 TURN 兜底
+  - 原生 Windows Graphics Capture 采集显示器/窗口，H.264 硬编优先；支持全屏观看
+  - 房间按频道派生（可选 PIN），观众准入上限默认 20 人；邀请码 `RS2.…` 一键加入
   - 可选系统声音（WASAPI 进程回环，自动排除 RaySpeak 自身，不会回声）
   - 画质 720p/1080p/1440p/2160p、30/60/120fps，可选码率上限
-  - 首次开启会请求管理员权限以创建虚拟网卡；内核用
-    `npm run easytier:fetch` 下载，详见 [docs/SCREEN_SHARE.md](docs/SCREEN_SHARE.md)
+  - 不需要管理员权限、不创建虚拟网卡；详见 [docs/SCREEN_SHARE.md](docs/SCREEN_SHARE.md)
 
 ## 本地能力（协议不提供或只做本地）
 
@@ -110,10 +114,9 @@ npm run typecheck
 
 ## 构建
 
-首次构建前拉取两个不入库的运行时资源（屏幕共享内核与 veRTC 音频 SDK）：
+首次构建前拉取不入库的运行时资源（veRTC 音频 SDK）：
 
 ```bash
-npm run easytier:fetch
 npm run volc:fetch
 npm run app:build
 ```
