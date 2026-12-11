@@ -544,11 +544,16 @@ export default function App() {
   // 靠它提示「有人在共享」，不用先点进共享页才知道。
   const [remoteShares, setRemoteShares] = useState(0)
 
-  // 控制面状态是全局的：不打开共享页也要跟踪，否则语音页的「有人在共享」徽标
-  // 和频道成员变化都不会更新。init 是幂等的。
+  // 控制面按需启动：只有进入共享页才初始化（事件监听 + 状态轮询）。
+  // 共享/观看中离开页面继续在后台跑；空闲时离开就把控制面释放掉，
+  // 否则没打开过共享页也会一直空转 1.5s 一次的状态轮询。
   useEffect(() => {
-    void share.init()
-  }, [])
+    if (page === 'share') {
+      void share.init()
+      return
+    }
+    void share.releaseIfIdle()
+  }, [page])
 
   useEffect(
     () =>

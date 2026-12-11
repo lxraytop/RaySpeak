@@ -199,6 +199,36 @@ export class ViewShare {
     if (reason === 'link') this.deps.log('控制面断开，已退出观看')
   }
 
+  /**
+   * 回到 idle（观众页的「返回 / 停止观看」用）。
+   *
+   * `stop()` 只把 stage 置为 `ended`，界面要留着「共享已结束」覆盖层让用户知道发生了什么；
+   * 但用户主动退出后必须能回到干净状态，否则 `viewer.stage !== 'idle'` 会让工具栏和舞台
+   * 永远停在观看模式——这正是「停止观看后页面回不去」的根因。
+   */
+  async reset() {
+    this.generation += 1
+    await this.release()
+    this.session = null
+    this.denied = null
+    this.retries = 0
+    this.localPaused = false
+    this.expectingAudio = false
+    this.waiters = {}
+    this.setStage('idle')
+    this.deps.patch({
+      sid: null,
+      hostId: null,
+      hostName: '',
+      stream: null,
+      transport: null,
+      needsPlay: false,
+      localPaused: false,
+      retries: 0,
+      failure: null,
+    })
+  }
+
   // ---------- 内部 ----------
 
   private setStage(stage: ViewerState['stage']) {

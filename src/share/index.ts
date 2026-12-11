@@ -188,6 +188,34 @@ class ShareClient {
     this.started = false
   }
 
+  /**
+   * 空闲时释放控制面：关掉房间、停掉状态轮询与事件监听。
+   *
+   * 共享页是按需初始化的（`init()`），离开页面且没有任何会话时必须把资源还回去，
+   * 否则 1.5s 一次的状态轮询和 7980 端口会在整个应用生命周期里一直占着。
+   * 有共享或有观看时**不释放**——共享中切到语音页要继续在后台跑。
+   * 房间会一起关掉：下次点「开始共享」时 `startShare()` 本来就会重新开房。
+   */
+  async releaseIfIdle(): Promise<boolean> {
+    if (!this.started) return false
+    const { host, viewer } = this.state
+    const busy =
+      Boolean(host.session) ||
+      host.phase === 'starting' ||
+      host.phase === 'live' ||
+      Boolean(viewer.sid) ||
+      viewer.stage === 'joining'
+    if (busy) return false
+    try {
+      await this.leaveRoom()
+    } catch {
+      /* 关闭房间失败也要继续释放本地监听 */
+    }
+    this.destroy()
+    this.set({ link: { ...EMPTY_LINK }, peers: [], remote: [] })
+    return true
+  }
+
   // ---------- 房间 ----------
 
   /** 房主开房间（已经在本房间里就复用）。 */
@@ -234,11 +262,14 @@ class ShareClient {
     this.set({ remote: [], peers: [], link: { ...EMPTY_LINK } })
   }
 
-  setProvider(provider: ShareProvider) {
-    if (provider === this.state.provider) return
+  setProvider(provider: ShareProvider): boolean {
+    if (provider === this.state.provider) return true
+    // 共享/观看中切换提供方会静默掐断正在进行的会话：这里直接拒绝，由界面提示先停掉。
+    if (this.state.host.session || this.state.viewer.sid) return false
     shareConfig.update({ provider })
     void this.leaveRoom()
     this.set({ provider })
+    return true
   }
 
   applyConfig() {
@@ -339,6 +370,14 @@ class ShareClient {
 
   async stopWatching() {
     await this.viewer.stop('user')
+    // 主动退出直接回到 idle：`stop()` 留下的 `ended` 是给「对方结束了」用的覆盖层，
+    // 用户自己点「停止观看」再看到「共享已结束」只会以为没点中。
+    await this.viewer.reset()
+  }
+
+  /** 观看失败/结束后回到干净状态（界面的「返回」）。 */
+  async resetViewer() {
+    await this.viewer.reset()
   }
 
   toggleViewerAudio(): boolean {

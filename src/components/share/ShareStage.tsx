@@ -1,4 +1,4 @@
-import { MonitorUp, Pause, Play, Square, TriangleAlert } from 'lucide-react'
+import { Eye, MonitorUp, Pause, Play, Square, TriangleAlert } from 'lucide-react'
 import { useEffect, useRef, type ReactNode } from 'react'
 import type { HostState, ViewerState } from '../../share/types'
 
@@ -29,12 +29,17 @@ function Overlay({
  *
  * 覆盖层与 Piik 的 StageOverlay 对齐：starting / paused / ended / error 都有
  * 明确说明，自动播放被拦截时给「点击播放」，而不是让画面无声黑屏。
+ *
+ * 这里不做任何「能不能开始」的判断：按钮是否可用、禁用时该说什么，都由页面给
+ * `canStart` / `disabledHint`，舞台只负责把状态如实画出来。
  */
 export function ShareStage({
   host,
   viewer,
+  mode,
   canStart,
-  onOpenPicker,
+  disabledHint,
+  onStart,
   onPlayBlocked,
   onPlay,
   onTogglePause,
@@ -42,8 +47,12 @@ export function ShareStage({
 }: {
   host: HostState
   viewer: ViewerState
+  /** 当前页签：决定空闲时舞台给的是「开始共享」还是「去看别人的共享」 */
+  mode: 'host' | 'viewer'
   canStart: boolean
-  onOpenPicker: () => void
+  /** 不能开始时给用户的一句话（没有就只禁用按钮） */
+  disabledHint?: string
+  onStart: () => void
   onPlayBlocked: () => void
   onPlay: () => void
   onTogglePause: () => void
@@ -99,10 +108,10 @@ export function ShareStage({
         <Overlay
           tone="off"
           title="共享已结束"
-          hint="可以重新选择画面再开始一次。"
+          hint="房间还开着，随时可以重新开始。"
           action={
-            <button className="primary-btn" disabled={!canStart} onClick={onOpenPicker}>
-              <MonitorUp size={14} /> 重新选择画面
+            <button className="primary-btn" disabled={!canStart} onClick={onStart}>
+              <MonitorUp size={14} /> 重新开始共享
             </button>
           }
         />
@@ -113,8 +122,8 @@ export function ShareStage({
           title="共享没有开始"
           hint={host.failure?.message ?? '请查看排障提示后重试。'}
           action={
-            <button className="primary-btn" disabled={!canStart} onClick={onOpenPicker}>
-              <MonitorUp size={14} /> 重新选择画面
+            <button className="primary-btn" disabled={!canStart} onClick={onStart}>
+              <MonitorUp size={14} /> 重试
             </button>
           }
         />
@@ -153,10 +162,10 @@ export function ShareStage({
         <Overlay
           tone="off"
           title="共享已结束"
-          hint="共享者停止了分享，或已离开频道。"
+          hint="对方停止了分享，或已经离开房间。"
           action={
             <button className="ghost-btn" onClick={onExitView}>
-              返回
+              返回共享列表
             </button>
           }
         />
@@ -168,7 +177,7 @@ export function ShareStage({
           hint={viewer.failure?.message ?? '请确认邀请码里的地址能连通（同一局域网，或已指向自建中继）。'}
           action={
             <button className="ghost-btn" onClick={onExitView}>
-              返回
+              返回共享列表
             </button>
           }
         />
@@ -177,20 +186,32 @@ export function ShareStage({
       {!viewing && !broadcasting && host.phase !== 'ended' && host.phase !== 'error' && (
         <div className="share-empty">
           <span className="share-empty-orb" />
-          <MonitorUp size={30} strokeWidth={1.6} />
-          <strong>共享你的屏幕</strong>
-          <span>房间里的人可以实时观看；画面与 TeamSpeak 语音互不干扰。</span>
-          <button className="primary-btn" disabled={!canStart} onClick={onOpenPicker}>
-            <MonitorUp size={14} /> 选择画面并开始
-          </button>
-          {!canStart && <span className="share-empty-hint">先连上服务器并进入频道，再选择画面。</span>}
+          {mode === 'viewer' ? (
+            <>
+              <Eye size={30} strokeWidth={1.6} />
+              <strong>观看别人的共享</strong>
+              <span>在左侧粘贴邀请码加入房间，然后从列表里点「观看」。</span>
+            </>
+          ) : (
+            <>
+              <MonitorUp size={30} strokeWidth={1.6} />
+              <strong>共享你的屏幕</strong>
+              <span>点一下就开始：自动开房间、采集并生成邀请码，语音不受影响。</span>
+              <button className="primary-btn" disabled={!canStart} onClick={onStart}>
+                <MonitorUp size={14} /> 开始共享
+              </button>
+              {!canStart && disabledHint && (
+                <span className="share-empty-hint">{disabledHint}</span>
+              )}
+            </>
+          )}
         </div>
       )}
 
       {host.phase === 'live' && host.stats?.ended && (
         <div className="share-stage-warning is-bad">
           <TriangleAlert size={13} />
-          采集已结束：你在系统浮条上点了「停止共享」，或被共享的窗口已关闭。
+          采集已中断：显示器被拔掉、锁屏或远程桌面会话切换了。重新开始共享即可恢复。
         </div>
       )}
 

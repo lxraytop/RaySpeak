@@ -6,7 +6,6 @@ import {
   Monitor,
   Pause,
   Play,
-  Settings2,
   Square,
   Volume2,
   VolumeX,
@@ -17,38 +16,35 @@ import type { HostState, ShareQuality, ViewerState } from '../../share/types'
 /**
  * 共享工具栏（Piik 的 HostShareControls）。
  *
- * 共享者：切换来源 / 暂停 / 停止 / 设置；观看者：声音 / 本机暂停 / 全屏 / 停止观看。
+ * 共享者：暂停 / 全屏 / 停止；观看者：声音 / 本机暂停 / 全屏 / 停止观看。
  * 按钮状态与 phase 绑定：starting 时全部禁用，pause 是 live 上的开关。
+ *
+ * 刻意**没有**「切换来源」和「画质」：采集粒度是显示器，画质与显示器都在左侧面板里，
+ * 放一个点了只会报「不支持」的按钮比不放更糟。
  */
 export function ShareControls({
   host,
   viewer,
   quality,
-  settingsOpen,
   fullscreen,
-  onPickSource,
   onPause,
   onResume,
   onStop,
   onStopWatching,
   onToggleAudio,
   onTogglePause,
-  onToggleSettings,
   onToggleFullscreen,
 }: {
   host: HostState
   viewer: ViewerState
   quality: ShareQuality
-  settingsOpen: boolean
   fullscreen: boolean
-  onPickSource: () => void
   onPause: () => void
   onResume: () => void
   onStop: () => void
   onStopWatching: () => void
   onToggleAudio: () => void
   onTogglePause: () => void
-  onToggleSettings: () => void
   onToggleFullscreen: () => void
 }) {
   const starting = host.phase === 'starting'
@@ -111,23 +107,12 @@ export function ShareControls({
           </div>
         </div>
         <span className="share-toolbar-divider" />
-        <button className="ghost-btn" disabled={starting} onClick={onPickSource}>
-          <Monitor size={13} /> 切换来源
-        </button>
         {live && (
           <button className="ghost-btn" onClick={host.paused ? onResume : onPause}>
             {host.paused ? <Play size={13} /> : <Pause size={13} />}
             {host.paused ? '继续' : '暂停'}
           </button>
         )}
-        <button
-          className={`ghost-btn${settingsOpen ? ' active' : ''}`}
-          disabled={starting}
-          onClick={onToggleSettings}
-          title="分享设置"
-        >
-          <Settings2 size={13} /> 设置
-        </button>
         <button
           className="ghost-btn"
           onClick={onToggleFullscreen}

@@ -6828,10 +6828,89 @@ textarea::placeholder {
 .share-page {
   grid-column: 2 / -1;
   display: grid;
-  grid-template-columns: 306px minmax(0, 1fr);
+  grid-template-columns: 320px minmax(0, 1fr);
+  grid-template-rows: auto minmax(0, 1fr);
   gap: 10px;
   min-height: 0;
   padding: 4px 10px 14px 0;
+}
+
+/* 顶部：标题 + 模式切换 + 高级设置入口，横跨两栏 */
+.share-top {
+  grid-column: 1 / -1;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 2px 4px 0;
+}
+
+.share-top-title {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  min-width: 0;
+}
+
+.share-top-title h2 {
+  margin: 0;
+  font-size: 17px;
+  letter-spacing: -0.01em;
+}
+
+.share-top-title span {
+  font-size: 11.5px;
+  color: var(--soft);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.share-modes {
+  display: inline-flex;
+  gap: 2px;
+  margin-left: auto;
+  padding: 3px;
+  border-radius: 999px;
+  background: var(--panel-soft);
+  border: 1px solid var(--line);
+}
+
+.share-modes button {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 14px;
+  border: none;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--soft);
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background 0.15s ease, color 0.15s ease;
+}
+
+.share-modes button:hover {
+  color: var(--ink-2);
+}
+
+.share-modes button.active {
+  background: var(--panel);
+  color: var(--ink);
+  box-shadow: var(--shadow-card);
+}
+
+.share-mode-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--soft);
+}
+
+.share-mode-dot.is-live {
+  background: #34b27b;
+  box-shadow: 0 0 0 3px rgba(52, 178, 123, 0.18);
 }
 
 .share-side {
@@ -8467,5 +8546,116 @@ body.rayspeak-theater .titlebar {
 .share-viewer-list .share-peer-meta {
   font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
   font-size: 10px;
+  color: var(--soft);
+}
+
+/* ── 共享页重做：模式切换、抽屉、面板内细节 ─────────────────────────── */
+
+.share-top > .ghost-btn {
+  flex: none;
+}
+
+.share-card-pill {
+  margin-left: auto;
+}
+
+.share-card .primary-btn {
+  justify-content: center;
+}
+
+.share-card .primary-btn.danger {
+  background: rgba(232, 86, 86, 0.12);
+  border-color: rgba(232, 86, 86, 0.32);
+  color: #e85656;
+}
+
+.share-card .primary-btn.danger:hover:not(:disabled) {
+  background: rgba(232, 86, 86, 0.18);
+}
+
+.share-join-input {
+  width: 100%;
+  padding: 8px 10px;
+  border-radius: 9px;
+  border: 1px solid var(--line);
+  background: var(--panel-soft);
+  color: var(--ink);
+  font-size: 12px;
+}
+
+.share-join-input:focus {
+  outline: none;
+  border-color: rgba(61, 107, 245, 0.55);
+}
+
+/* 高级设置抽屉：右侧滑出，关掉即回到原状 */
+.share-drawer-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 60;
+  display: flex;
+  justify-content: flex-end;
+  background: rgba(6, 10, 20, 0.42);
+  backdrop-filter: blur(2px);
+}
+
+.share-drawer {
+  width: min(420px, 92vw);
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  background: var(--panel);
+  border-left: 1px solid var(--line);
+  box-shadow: -18px 0 40px rgba(6, 10, 20, 0.28);
+}
+
+.share-drawer-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 16px 18px 12px;
+  border-bottom: 1px solid var(--line);
+}
+
+.share-drawer-head h3 {
+  margin: 0;
+  font-size: 15px;
+}
+
+.share-drawer-head p {
+  margin: 4px 0 0;
+  font-size: 11.5px;
+  color: var(--soft);
+}
+
+.share-drawer-body {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 14px 18px 20px;
+}
+
+.share-diag-toggle {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  padding: 0;
+  border: none;
+  background: transparent;
+  color: var(--ink-2);
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.share-diag-toggle span {
+  margin-left: auto;
+  font-weight: 500;
+  font-size: 11px;
   color: var(--soft);
 }

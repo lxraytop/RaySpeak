@@ -133,7 +133,21 @@ export class ShareLink {
     // 状态推送（`ts://share-signal-state`）在 WebView 里并不可靠：实测成员表和
     // 信令帧都能到，唯独状态帧不到，前端会永远停在「正在连接房主」。
     // 用低频轮询兜底，代价是每 1.5s 一次本地命令调用（去重后不会引起重渲染）。
-    this.timer = window.setInterval(() => void this.refresh(), 1500)
+    // **只在房间里才轮询**：没有房间时状态不会变，空转的定时器纯属浪费。
+    this.syncTimer()
+  }
+
+  /** 按需启停状态轮询：有房间才开，房间关掉立刻停。 */
+  private syncTimer() {
+    const needed = this.status.phase !== 'off'
+    if (needed && this.timer == null) {
+      this.timer = window.setInterval(() => void this.refresh(), 1500)
+      return
+    }
+    if (!needed && this.timer != null) {
+      window.clearInterval(this.timer)
+      this.timer = null
+    }
   }
 
   stop() {
@@ -194,7 +208,9 @@ export class ShareLink {
   async leave() {
     await protocol.shareSignalStop().catch(() => {})
     this.status = { ...EMPTY_LINK }
+    this.lastKey = ''
     this.handlers?.link(this.status)
+    this.syncTimer()
   }
 
   async send(to: string, payload: string): Promise<void> {
@@ -235,5 +251,6 @@ export class ShareLink {
     this.status = status
     this.handlers?.link(status)
     this.handlers?.peers(this.peers())
+    this.syncTimer()
   }
 }
