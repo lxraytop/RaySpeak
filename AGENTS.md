@@ -9,7 +9,7 @@ RaySpeak 是一个 Windows 桌面 TeamSpeak 3 第三方客户端：
 - 前端：React 19 + TypeScript 5.6 + Vite 6，单页应用，UI 风格接近 KOOK / 语音房产品
 - 桌面壳：Tauri 2（WebView2、无边框透明窗口、NSIS 打包）
 - 协议层：Rust + `tsclient-rs 0.2.7`（**仓库内 vendor 了带补丁的副本**）
-- 当前版本：`0.5.0`，应用标识 `gg.rayspeak.app`
+- 当前版本：`0.5.1`，应用标识 `gg.rayspeak.app`
 
 已实现：真实加密握手、频道目录、**全服成员可见（`channelsubscribeall`）**、成员状态、
 文字/私聊消息、头像、频道/服务器/组图标、频道文件传输、成员管理、Opus 语音收发、

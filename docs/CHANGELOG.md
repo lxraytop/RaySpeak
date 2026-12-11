@@ -1,6 +1,32 @@
 # 变更记录
 
-记录 RaySpeak 的功能演进与协议层修正。`0.3.0` 之前的批次按分支归档；当前版本 `0.5.0`。
+记录 RaySpeak 的功能演进与协议层修正。`0.3.0` 之前的批次按分支归档；当前版本 `0.5.1`。
+
+## 0.5.1 · 采集来源支持选窗口，声音按来源切换
+
+### 新增
+
+- `crates/raycapture/src/window.rs`：WGC 单窗口采集。`CreateForWindow` +
+  `CreateFreeThreaded` 帧池，帧仍是 D3D11 纹理，复用现有 bridge + NVENC 链路。
+  窗口枚举过滤掉工具窗口、通知区宿主、被挂起的 UWP 窗口、自身进程与过小窗口。
+- 新命令 `share_media_windows`；`MediaInfo` 增加 `source_kind`（`monitor` / `window`）。
+- 共享面板新增「整个屏幕 / 指定窗口」切换与窗口列表（带刷新按钮）。
+  窗口只在切到该模式时才枚举。
+
+### 行为变化
+
+- 声音抓取目标跟采集来源走：选窗口 → 只抓该窗口所属进程树
+  （`PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE`）；选全屏 → 除 RaySpeak
+  自身外的全部桌面声音（`EXCLUDE_TARGET_PROCESS_TREE`，与原来一致）。
+- 共享中在屏幕 ↔ 窗口之间切换是热切换，声音目标跟着换但沿用同一个广播通道，
+  观众不用重连。
+- 窗口关闭 → 自动结束共享并提示；窗口改尺寸 → 自动重建编码链路。
+- 原生尺寸编码也对齐到偶数：窗口尺寸可能是奇数，NVENC 建会话会失败。
+
+### 验证
+
+- 临时探针实测：1920×1152 窗口 WGC 采集 + NVENC 硬编 5 秒 60 帧，
+  SPS `Main@4.2`（`profile-level-id=4d402a`）。
 
 ## 未发布 · 分支 `feat/share-piik` · 屏幕共享按 Piik 拓扑重做（控制面 / 媒体面分离）
 
