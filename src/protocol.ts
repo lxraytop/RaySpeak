@@ -389,6 +389,8 @@ export const protocol = {
   shareMediaStop: () => invoke<void>('share_media_stop'),
   /** 列出可采集的显示器 */
   shareMediaOutputs: () => invoke<ShareMediaOutputDto[]>('share_media_outputs'),
+  /** 列出可采集的窗口 */
+  shareMediaWindows: () => invoke<ShareMediaWindowDto[]>('share_media_windows'),
   /** 共享中改画质：码率 / 帧率 / 分辨率档位都立刻生效，观众不用重连 */
   shareMediaReconfigure: (options: ShareMediaReconfigureDto) =>
     invoke<ShareMediaInfoDto>('share_media_reconfigure', { options }),
@@ -452,6 +454,8 @@ export interface ShareMediaStartDto {
   bitrate?: number
   /** 采集哪个显示器；省略 = 第一个已连接桌面的 */
   output?: number
+  /** 采集某个窗口（HWND，十进制字符串）；给了就忽略 `output` */
+  window?: string
   /** 目标短边（像素）；0 或省略 = 原画 */
   resolution?: number
   /** 是否带系统声音 */
@@ -468,6 +472,8 @@ export interface ShareMediaReconfigureDto {
   resolution?: number
   /** 换一块显示器采集（DXGI 输出序号） */
   output?: number
+  /** 换成某个窗口采集（HWND，十进制字符串）；给了就忽略 `output` */
+  window?: string
 }
 
 export interface ShareMediaOutputDto {
@@ -479,8 +485,18 @@ export interface ShareMediaOutputDto {
   adapterIndex: number
 }
 
+export interface ShareMediaWindowDto {
+  /** HWND，十进制字符串（指针宽度，JSON 数字会丢精度） */
+  hwnd: string
+  title: string
+  processId: number
+  processName: string
+  width: number
+  height: number
+}
+
 export interface ShareMediaInfoDto {
-  /** 采集尺寸（显示器原生） */
+  /** 采集尺寸（显示器原生尺寸，或窗口尺寸） */
   width: number
   height: number
   /** 编码尺寸；选了降分辨率档位时小于采集尺寸 */
@@ -496,6 +512,8 @@ export interface ShareMediaInfoDto {
   level: string
   driverVersion: string
   hasAudio: boolean
+  /** `monitor` 或 `window` */
+  sourceKind: string
 }
 
 export type ShareMediaViewerState = 'connecting' | 'watching' | 'failed' | 'closed'

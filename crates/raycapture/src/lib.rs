@@ -61,6 +61,7 @@ pub mod error;
 pub mod gpu;
 pub mod h264;
 pub mod nvenc;
+pub mod window;
 
 pub use bridge::FramePath;
 pub use capture::{DesktopDuplicator, FrameInfo};
@@ -68,6 +69,7 @@ pub use error::{CaptureError, Result};
 pub use gpu::{AdapterInfo, OutputInfo, Topology};
 pub use h264::{find_sps, is_keyframe, parse_sps, split_frames, split_nals, SpsInfo};
 pub use nvenc::{Capabilities, EncodedFrame, EncoderConfig, NvencEncoder, Profile};
+pub use window::{list_windows, window_process_id, window_size, WindowCapturer, WindowInfo};
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -80,6 +82,8 @@ pub struct CaptureConfig {
     pub bitrate: u32,
     /// 采集哪个输出（显示器）。`None` = 第一个已连接桌面的输出。
     pub output: Option<u32>,
+    /// 采集某个窗口（HWND）。给了就**忽略** [`Self::output`]，走 WGC 单窗口采集。
+    pub window: Option<isize>,
     /// 编码输出尺寸。`None` = 按采集到的原生尺寸原样编码。
     ///
     /// 给值时采集仍然按显示器原生尺寸抓帧，只在 NVENC 内部缩放到这个尺寸
@@ -97,6 +101,7 @@ impl Default for CaptureConfig {
             fps: 60,
             bitrate: 8_000_000,
             output: None,
+            window: None,
             encode_size: None,
             gop_length: 60,
             profile: Profile::Main,
@@ -113,23 +118,59 @@ pub struct Frame {
     pub encode_ms: f64,
     /// 中转耗时（毫秒）。零拷贝路径接近 0。
     pub transfer_ms: f64,
-    /// DXGI 报告的累积帧数。大于 1 说明中间有帧被合并。
+    /// DXGI 报告的累积帧数。大于 1 说明中间有帧被合并。窗口采集恒为 1。
     pub accumulated_frames: u32,
     /// 累计已编码帧数。
     pub index: u64,
 }
 
+/// 采集来源。两条路的产物都是 D3D11 纹理，后面的中转与编码完全共用。
+enum Source {
+    Desktop(DesktopDuplicator),
+    Window(WindowCapturer),
+}
+
+impl Source {
+    fn acquire(&mut self, timeout_ms: u32) -> Result<Option<(ID3D11Texture2D, FrameInfo)>> {
+        match self {
+            Source::Desktop(duplicator) => duplicator.acquire(timeout_ms),
+            Source::Window(capturer) => capturer.acquire(timeout_ms),
+        }
+    }
+
+    fn release(&mut self) -> Result<()> {
+        match self {
+            Source::Desktop(duplicator) => duplicator.release(),
+            Source::Window(capturer) => capturer.release(),
+        }
+    }
+
+    fn width(&self) -> u32 {
+        match self {
+            Source::Desktop(duplicator) => duplicator.width,
+            Source::Window(capturer) => capturer.width,
+        }
+    }
+
+    fn height(&self) -> u32 {
+        match self {
+            Source::Desktop(duplicator) => duplicator.height,
+            Source::Window(capturer) => capturer.height,
+        }
+    }
+}
+
 /// 屏幕采集 + 硬件编码的一体化流水线。
 ///
 /// **字段顺序就是析构顺序，不能随便改**：编码器会话注册着 `bridge` 的目标纹理，
-/// 必须先销毁编码器（注销纹理）再释放纹理与设备。声明成 `duplicator → bridge →
+/// 必须先销毁编码器（注销纹理）再释放纹理与设备。声明成 `source → bridge →
 /// encoder` 时纹理会先于编码器释放，NVENC 去注销一张已经释放的纹理直接崩
 /// （实测进程退出码 `0xcfffffff`）。热切换画质档位会重建整条链路，所以这条在
 /// 真实使用中一定会走到。
 pub struct ScreenEncoder {
     encoder: NvencEncoder,
     bridge: bridge::FrameBridge,
-    duplicator: DesktopDuplicator,
+    source: Source,
     config: CaptureConfig,
     encode_width: u32,
     encode_height: u32,
@@ -138,11 +179,11 @@ pub struct ScreenEncoder {
 }
 
 impl ScreenEncoder {
-    /// 建立整条链路：探测拓扑 → 建两个 D3D11 设备 → 复制输出 → 开 NVENC 会话。
+    /// 建立整条链路：探测拓扑 → 建两个 D3D11 设备 → 采集（显示器或窗口）→ 开 NVENC 会话。
     pub fn new(config: CaptureConfig) -> Result<Self> {
         unsafe {
             use windows::Win32::System::Com::{CoInitializeEx, COINIT_MULTITHREADED};
-            // 采集线程必须初始化 COM，DXGI 依赖它。
+            // 采集线程必须初始化 COM，DXGI 与 WGC 都依赖它。
             let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
         }
 
@@ -150,15 +191,25 @@ impl ScreenEncoder {
         let (src_device, src_ctx) = capture::create_device(&topology.capture_adapter)?;
         let (dst_device, dst_ctx) = capture::create_device(&topology.encode_adapter)?;
 
-        // DuplicateOutput 只能复制**同一个适配器**上的输出，用 NVIDIA 设备去复制
-        // Intel 的输出会返回 E_INVALIDARG。
-        let duplicator = DesktopDuplicator::from_parts(src_device, src_ctx, &topology)?;
-        let width = duplicator.width;
-        let height = duplicator.height;
+        let (source, src_ctx) = match config.window {
+            // 窗口采集：帧由 WGC 送到采集侧设备上，中转照旧按适配器拓扑选路径。
+            Some(window) => {
+                let capturer = WindowCapturer::new(&src_device, window)?;
+                (Source::Window(capturer), src_ctx)
+            }
+            // DuplicateOutput 只能复制**同一个适配器**上的输出，用 NVIDIA 设备去复制
+            // Intel 的输出会返回 E_INVALIDARG。
+            None => {
+                let duplicator = DesktopDuplicator::from_parts(src_device, src_ctx.clone(), &topology)?;
+                (Source::Desktop(duplicator), src_ctx)
+            }
+        };
+        let width = source.width();
+        let height = source.height();
 
         let bridge = bridge::FrameBridge::new(
             topology.same_adapter,
-            duplicator.context().clone(),
+            src_ctx,
             &dst_device,
             dst_ctx,
             width,
@@ -166,13 +217,15 @@ impl ScreenEncoder {
         )?;
 
         // 编码尺寸：默认等于采集尺寸；给了 encode_size 就压到不超过采集尺寸，
-        // 并对齐到偶数（H.264 要求宽高都是 2 的倍数）。
+        // 并对齐到偶数（H.264 4:2:0 要求宽高都是 2 的倍数）。
+        // 显示器尺寸天然是偶数，**窗口尺寸不是**（WGC 给的是窗口实际像素），
+        // 所以原生尺寸这条也要对齐，否则奇数宽高会让 NVENC 直接建会话失败。
         let (encode_width, encode_height) = match config.encode_size {
             Some((w, h)) => (
                 (w.min(width) & !1).max(16),
                 (h.min(height) & !1).max(16),
             ),
-            None => (width, height),
+            None => ((width & !1).max(16), (height & !1).max(16)),
         };
 
         let mut encoder = NvencEncoder::new(
@@ -191,7 +244,7 @@ impl ScreenEncoder {
         encoder.register_texture(bridge.target().as_raw())?;
 
         Ok(ScreenEncoder {
-            duplicator,
+            source,
             bridge,
             encoder,
             config,
@@ -203,11 +256,11 @@ impl ScreenEncoder {
     }
 
     pub fn width(&self) -> u32 {
-        self.duplicator.width
+        self.source.width()
     }
 
     pub fn height(&self) -> u32 {
-        self.duplicator.height
+        self.source.height()
     }
 
     /// 编码输出尺寸。配置了 [`CaptureConfig::encode_size`] 时会小于采集尺寸。
@@ -244,15 +297,16 @@ impl ScreenEncoder {
 
     /// 抓一帧并编码，码流以 Annex-B 追加到 `out`。
     ///
-    /// - `Ok(None)`：超时，桌面没有变化。**这不是错误**，DXGI 是变化驱动的。
-    /// - `Err(CaptureError::AccessLost)`：桌面分辨率变了 / 切换了显示器 / 锁屏，
-    ///   需要丢弃整个 `ScreenEncoder` 并重新 `new()`。
+    /// - `Ok(None)`：超时，画面没有变化。**这不是错误**，两种采集都是变化驱动的。
+    /// - `Err(CaptureError::AccessLost)`：桌面分辨率变了 / 切换了显示器 / 锁屏 /
+    ///   窗口改了大小，需要丢弃整个 `ScreenEncoder` 并重新 `new()`。
+    /// - `Err(CaptureError::SourceEnded)`：被共享的窗口已关闭，采集该停了。
     pub fn next_frame(&mut self, timeout_ms: u32, out: &mut Vec<u8>) -> Result<Option<Frame>> {
-        let Some((desktop, info)) = self.duplicator.acquire(timeout_ms)? else {
+        let Some((desktop, info)) = self.source.acquire(timeout_ms)? else {
             return Ok(None);
         };
         let transfer_ms = self.bridge.transfer(&desktop)?;
-        self.duplicator.release()?;
+        self.source.release()?;
 
         let before = out.len();
         let encoded = self.encoder.encode(out)?;
@@ -290,3 +344,4 @@ impl ScreenEncoder {
 }
 
 use windows::core::Interface;
+use windows::Win32::Graphics::Direct3D11::ID3D11Texture2D;

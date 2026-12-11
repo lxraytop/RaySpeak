@@ -14,7 +14,7 @@ import { needsFailureHelp } from '../share/failure'
 import { limitationText } from '../share/encode'
 import { screenBitrate } from '../share/quality'
 import { hostStatus, pathLabel, viewerStatus } from '../share/status'
-import type { ShareQuality, ShareSessionInfo } from '../share/types'
+import type { ShareQuality, ShareSessionInfo, SourceKind } from '../share/types'
 import { decodeInvite, encodeInvite, type ShareInvite } from '../screenShareInvite'
 import { FailureDialog } from './share/FailureDialog'
 import { HostPanel } from './share/HostPanel'
@@ -77,6 +77,11 @@ export function ScreenSharePage({
   const [noticeDismissed, setNoticeDismissed] = useState(false)
   /** 采集哪块显示器（DXGI 输出序号）；undefined = 第一块已连接桌面的 */
   const [output, setOutput] = useState<number | undefined>(undefined)
+  /** 采集整个屏幕还是某个窗口 */
+  const [kind, setKind] = useState<SourceKind>('monitor')
+  /** 采集哪个窗口（HWND 十进制字符串）；undefined = 列表里的第一个 */
+  const [windowId, setWindowId] = useState<string | undefined>(undefined)
+  const [windowsLoading, setWindowsLoading] = useState(false)
   const stageRef = useRef<HTMLDivElement>(null)
 
   const peers = useMemo(() => state.peers.filter((peer) => !peer.me), [state.peers])
@@ -99,6 +104,27 @@ export function ScreenSharePage({
     if (mode !== 'host') return
     void share.refreshSources()
   }, [mode])
+
+  /** 窗口枚举要遍历全部顶层窗口，比枚举输出贵：只在真的选了「窗口」时才做。 */
+  const refreshWindows = useCallback(async () => {
+    setWindowsLoading(true)
+    try {
+      const list = await share.refreshWindows()
+      setWindowId((current) =>
+        current && list.some((item) => item.id === `window:${current}`)
+          ? current
+          : list[0]?.id.replace('window:', ''),
+      )
+      return list
+    } finally {
+      setWindowsLoading(false)
+    }
+  }, [])
+
+  useEffect(() => {
+    if (mode !== 'host' || kind !== 'window') return
+    void refreshWindows()
+  }, [mode, kind, refreshWindows])
 
   // 谁在活动就自动切到对应模式：点了「开始共享」或「观看」后不用自己再切页签。
   useEffect(() => {
@@ -220,12 +246,16 @@ export function ScreenSharePage({
 
   /** 一键开始：开房间 + 采集 + 编码 + 出邀请码，全部在一次点击里完成。 */
   const startShare = async () => {
+    if (kind === 'window' && !windowId) {
+      onToast('没有选中窗口：先在「指定窗口」里挑一个，或切回「整个屏幕」')
+      return
+    }
     setBusy('start')
     try {
       const failure = await share.startShare(config.quality, {
         degradation: config.degradation,
         pin,
-        output,
+        ...(kind === 'window' ? { window: windowId } : { output }),
       })
       if (failure) {
         if (needsFailureHelp(failure)) setFailureOpen(true)
@@ -309,8 +339,31 @@ export function ScreenSharePage({
   /** 换显示器：共享中直接热切换，否则留给下一次开始共享。 */
   const applyOutput = (next: number) => {
     setOutput(next)
-    if (host.phase === 'live') void share.switchSource(next)
+    if (host.phase === 'live') void share.switchSource({ output: next })
   }
+
+  /** 换窗口：共享中由下面的 effect 统一热切换（声音目标一起换）。 */
+  const applyWindow = (hwnd: string) => setWindowId(hwnd)
+
+  /** 屏幕 ↔ 窗口：共享中热切换，观众不用重连。 */
+  const applyKind = (next: SourceKind) => {
+    if (next === kind) return
+    setKind(next)
+    // 切回屏幕：直接热切换（没选过显示器时由 host 侧补第一块已连接桌面的屏）。
+    if (next === 'monitor' && host.phase === 'live') void share.switchSource({ output })
+  }
+
+  /**
+   * 窗口来源的切换统一走这里：切到「窗口」后列表可能还没枚举回来，
+   * 等选中的 HWND 到位再切，避免「点了没反应」。
+   */
+  useEffect(() => {
+    if (mode !== 'host' || kind !== 'window' || host.phase !== 'live') return
+    if (!windowId) return
+    if (host.source?.kind === 'window' && host.source.id === `window:${windowId}`) return
+    void share.switchSource({ window: windowId })
+  }, [mode, kind, windowId, host.phase, host.source])
+
 
   const handlePlayBlocked = useCallback(() => share.markViewerNeedsPlay(), [])
   const handleViewerPlay = useCallback(() => {
@@ -366,7 +419,11 @@ export function ScreenSharePage({
             provider={provider}
             config={config}
             sources={state.sources}
+            windows={state.windows}
+            kind={kind}
             output={output}
+            windowId={windowId ? `window:${windowId}` : undefined}
+            windowsLoading={windowsLoading}
             busy={busy}
             inviteCode={inviteCodeForHost}
             lanOnly={lanOnly}
@@ -376,7 +433,10 @@ export function ScreenSharePage({
             onStop={() => void share.stopShare()}
             onCopyInvite={() => void copyInvite()}
             onChangeQuality={applyQuality}
+            onChangeKind={applyKind}
             onChangeOutput={applyOutput}
+            onChangeWindow={applyWindow}
+            onRefreshWindows={() => void refreshWindows()}
             onLeaveRoom={() => void share.leaveRoom()}
           />
         ) : (

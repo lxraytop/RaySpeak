@@ -2126,6 +2126,7 @@ pub fn run() {
             share::media::share_media_start,
             share::media::share_media_stop,
             share::media::share_media_outputs,
+            share::media::share_media_windows,
             share::media::share_media_reconfigure,
             share::media::share_media_offer,
             share::media::share_media_answer,

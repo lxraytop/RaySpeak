@@ -49,6 +49,12 @@ export interface HostDeps {
 /** 上行总预算：实测本机 WiFi 上行约 28 Mbps，留一截余量。 */
 const DEFAULT_UPLINK_CAP = 24_000_000
 
+/** 共享者选的采集来源：显示器（DXGI 输出序号）或某个窗口（HWND 字符串）。 */
+export interface ShareSourceSelection {
+  output?: number
+  window?: string
+}
+
 export class HostShare {
   private generation = 0
   private phase: HostState['phase'] = 'idle'
@@ -58,6 +64,8 @@ export class HostShare {
   private media: ShareMediaInfoDto | null = null
   /** 当前采集的显示器序号（DXGI 输出）。 */
   private output: number | undefined
+  /** 当前采集的窗口 HWND（十进制字符串）。 */
+  private window: string | undefined
   private viewers = new Map<string, HostViewer>()
   private admitted = new Set<string>()
   private announceTimer: number | null = null
@@ -102,7 +110,7 @@ export class HostShare {
   /** 开始共享。返回 null 表示成功；失败时状态已更新（cancelled 或 error）。 */
   async start(
     quality: ShareQuality,
-    options: StartShareOptions & { pin?: string; output?: number } = {},
+    options: StartShareOptions & { pin?: string } & ShareSourceSelection = {},
   ): Promise<ShareFailure | null> {
     if (this.phase === 'starting' || this.phase === 'live') return null
     if (!this.deps.ready()) {
@@ -128,20 +136,34 @@ export class HostShare {
     const normalized = normalizeQuality(quality)
     const { protocol } = await import('../protocol')
 
-    // 先摸清显示器：既为了给采集指定输出，也为了按真实像素数算码率。
-    let output = options.output
-    let outputName = '整个屏幕'
+    // 先摸清来源：既为了给采集指定目标，也为了按真实像素数算码率。
+    const window = options.window
+    let output = window ? undefined : options.output
+    let sourceName = '整个屏幕'
+    let sourceKind: 'monitor' | 'window' = window ? 'window' : 'monitor'
     let sourceWidth = 0
     let sourceHeight = 0
     try {
-      const outputs = await protocol.shareMediaOutputs()
-      const usable = outputs.filter((item) => item.attachedToDesktop)
-      if (output == null && usable.length) output = usable[0].index
-      const picked = outputs.find((item) => item.index === output)
-      if (picked) {
-        sourceWidth = picked.width
-        sourceHeight = picked.height
-        outputName = picked.name ? `${picked.name}（${picked.width}×${picked.height}）` : '整个屏幕'
+      if (window) {
+        const windows = await protocol.shareMediaWindows()
+        const picked = windows.find((item) => item.hwnd === window)
+        if (picked) {
+          sourceWidth = picked.width
+          sourceHeight = picked.height
+          sourceName = picked.processName
+            ? `${picked.title}（${picked.processName}）`
+            : picked.title
+        }
+      } else {
+        const outputs = await protocol.shareMediaOutputs()
+        const usable = outputs.filter((item) => item.attachedToDesktop)
+        if (output == null && usable.length) output = usable[0].index
+        const picked = outputs.find((item) => item.index === output)
+        if (picked) {
+          sourceWidth = picked.width
+          sourceHeight = picked.height
+          sourceName = picked.name ? `${picked.name}（${picked.width}×${picked.height}）` : '整个屏幕'
+        }
       }
     } catch {
       // 枚举失败不致命：交给 Rust 侧用默认输出。
@@ -155,6 +177,7 @@ export class HostShare {
         resolution: normalized.resolution,
         audio: normalized.systemAudio,
         output,
+        window,
         uplinkCap: DEFAULT_UPLINK_CAP,
         iceServers: iceServers(config).map((server) => ({
           urls: Array.isArray(server.urls) ? server.urls : [server.urls],
@@ -173,10 +196,11 @@ export class HostShare {
 
     this.media = info
     this.output = output
+    this.window = window
     const source = {
-      id: `output:${info.width}x${info.height}`,
-      name: outputName,
-      kind: 'monitor' as const,
+      id: window ? `window:${window}` : `output:${info.width}x${info.height}`,
+      name: sourceName,
+      kind: sourceKind,
       width: info.width,
       height: info.height,
       primary: true,
@@ -213,43 +237,62 @@ export class HostShare {
   }
 
   /**
-   * 共享中切换来源。
+   * 共享中切换来源（显示器或窗口）。
    *
-   * DXGI Desktop Duplication 的粒度是**显示器**，没有「选窗口」这回事；
-   * 换显示器可以热切换（Rust 侧重建采集与编码器，观众按带内 SPS 自动跟上）。
+   * 两条路都是热切换：Rust 侧重建采集与编码器，观众按带内 SPS 自动跟上。
+   * 声音目标跟着来源一起换——窗口只抓它所属进程，全屏抓除 RaySpeak 外的全部桌面声音。
+   *
+   * 「窗口 → 屏幕」必须给 Rust 一个**具体的**输出序号：它只有看到 `output` 才会把
+   * 窗口清掉，缺省会被当成「什么都没改」。所以这里在缺省时补第一块已连接桌面的屏。
    */
   async switchSource(
-    options: SwitchSourceOptions & { output?: number } = {},
+    options: SwitchSourceOptions & ShareSourceSelection = {},
   ): Promise<ShareFailure | null> {
     if (this.phase !== 'live' || !this.session) return null
-    if (options.output == null || options.output === this.output) {
-      const failure = classifyShareFailure(
-        new Error('source/unsupported|硬件采集按显示器工作，暂不支持切换到单个窗口'),
-        'source',
-      )
-      this.deps.patch({ failure: null })
-      this.deps.log('硬件采集按显示器工作，暂不支持切换到单个窗口')
-      return failure
+    const window = options.window
+    let output = window ? undefined : options.output
+    if (window == null && this.window == null && (output == null || output === this.output)) {
+      return null
     }
+    if (window != null && window === this.window) return null
     const { protocol } = await import('../protocol')
     try {
-      const info = await protocol.shareMediaReconfigure({ output: options.output })
+      const outputs = window
+        ? []
+        : await protocol.shareMediaOutputs().catch(() => [])
+      if (window == null && output == null) {
+        output = outputs.find((item) => item.attachedToDesktop)?.index
+        if (output == null) throw new Error('没有可采集的显示器')
+      }
+      const info = await protocol.shareMediaReconfigure(window ? { window } : { output })
       this.media = info
-      this.output = options.output
-      const outputs = await protocol.shareMediaOutputs().catch(() => [])
-      const picked = outputs.find((item) => item.index === options.output)
-      const sourceName = picked?.name
-        ? `${picked.name}（${picked.width}×${picked.height}）`
-        : '整个屏幕'
+      this.output = output
+      this.window = window
+      let sourceName = '整个屏幕'
+      let sourceKind: 'monitor' | 'window' = 'monitor'
+      if (window) {
+        sourceKind = 'window'
+        const picked = (await protocol.shareMediaWindows().catch(() => [])).find(
+          (item) => item.hwnd === window,
+        )
+        sourceName = picked
+          ? picked.processName
+            ? `${picked.title}（${picked.processName}）`
+            : picked.title
+          : '窗口'
+      } else {
+        const picked = outputs.find((item) => item.index === output)
+        sourceName = picked?.name ? `${picked.name}（${picked.width}×${picked.height}）` : '整个屏幕'
+      }
       const source = {
-        id: `output:${info.width}x${info.height}`,
+        id: window ? `window:${window}` : `output:${info.width}x${info.height}`,
         name: sourceName,
-        kind: 'monitor' as const,
+        kind: sourceKind,
         width: info.width,
         height: info.height,
         primary: true,
       }
-      const session = { ...this.session, sourceName, name: sourceName }
+      const session = { ...this.session, sourceName, name: sourceName, sourceKind }
       this.session = session
       this.deps.patch({ session, source })
       this.broadcast({ t: 'announce', v: 2, s: session })
@@ -258,7 +301,7 @@ export class HostShare {
     } catch (error) {
       const failure = classifyShareFailure(error, 'source')
       this.deps.patch({ failure: null })
-      this.deps.log(`切换显示器失败：${error instanceof Error ? error.message : String(error)}`)
+      this.deps.log(`切换来源失败：${error instanceof Error ? error.message : String(error)}`)
       return failure
     }
   }
@@ -549,7 +592,7 @@ export class HostShare {
             width: media.width,
             height: media.height,
             fps: Math.round(fps),
-            surface: 'monitor',
+            surface: media.sourceKind === 'window' ? 'window' : 'monitor',
             ended: false,
           }
           const encode: ShareEncodeStats = {
@@ -605,6 +648,7 @@ export class HostShare {
     await protocol.shareMediaStop().catch(() => {})
     this.media = null
     this.output = undefined
+    this.window = undefined
     this.viewers.clear()
     this.admitted.clear()
     this.paused = false

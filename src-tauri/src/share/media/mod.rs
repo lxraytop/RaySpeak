@@ -38,7 +38,7 @@ use tokio::sync::{broadcast, oneshot};
 
 use raycapture::{CaptureConfig, Profile, ScreenEncoder};
 
-use super::audio::AudioSession;
+use super::audio::{AudioSession, AudioTarget};
 use super::error;
 use peer::{AudioPayload, FramePayload, SharedCounters, Viewer, ViewerState};
 
@@ -66,6 +66,10 @@ pub struct MediaStartOptions {
     pub bitrate: Option<u32>,
     /// 采集哪个显示器，`None` = 第一个已连接桌面的。
     pub output: Option<u32>,
+    /// 采集某个窗口（HWND，十进制字符串）。给了就忽略 `output`。
+    ///
+    /// 用字符串而不是数字：HWND 在 64 位上是指针宽度，JSON 数字过不了 JS 的 2^53。
+    pub window: Option<String>,
     /// 目标短边（像素）。`0` / `None` = 原画，不缩放。
     pub resolution: Option<u32>,
     /// 是否带系统声音。
@@ -84,6 +88,19 @@ pub struct MediaReconfigureOptions {
     pub resolution: Option<u32>,
     /// 换一块显示器采集。
     pub output: Option<u32>,
+    /// 换成某个窗口采集（HWND，十进制字符串）。给了就忽略 `output`。
+    pub window: Option<String>,
+}
+
+/// 解析前端传来的 HWND 字符串。
+fn parse_window(raw: &str) -> Result<isize, String> {
+    let value = raw.trim();
+    let parsed = if let Some(hex) = value.strip_prefix("0x") {
+        isize::from_str_radix(hex, 16)
+    } else {
+        value.parse::<isize>()
+    };
+    parsed.map_err(|_| error::code("media", "bad-window", format!("窗口句柄无效：{raw}")))
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -100,7 +117,7 @@ pub struct IceServerInput {
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MediaInfo {
-    /// 采集尺寸（显示器原生尺寸）。
+    /// 采集尺寸（显示器原生尺寸，或窗口尺寸）。
     pub width: u32,
     pub height: u32,
     /// 编码尺寸。选了降分辨率档位时小于采集尺寸。
@@ -118,6 +135,8 @@ pub struct MediaInfo {
     pub driver_version: String,
     /// 是否带系统声音。
     pub has_audio: bool,
+    /// `monitor` 或 `window`。
+    pub source_kind: String,
 }
 
 /// 一个可采集的显示器。
@@ -130,6 +149,19 @@ pub struct OutputDto {
     pub height: u32,
     pub attached_to_desktop: bool,
     pub adapter_index: u32,
+}
+
+/// 一个可采集的窗口。
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WindowDto {
+    /// HWND，十进制字符串（见 [`MediaStartOptions::window`]）。
+    pub hwnd: String,
+    pub title: String,
+    pub process_id: u32,
+    pub process_name: String,
+    pub width: u32,
+    pub height: u32,
 }
 
 /// 单个观众的报告。
@@ -167,6 +199,26 @@ struct CaptureParams {
     /// 目标短边；`0` = 原画。
     resolution: u32,
     output: Option<u32>,
+    /// 采集某个窗口；`None` = 采集显示器。
+    window: Option<isize>,
+}
+
+impl CaptureParams {
+    fn source_kind(&self) -> &'static str {
+        if self.window.is_some() {
+            "window"
+        } else {
+            "monitor"
+        }
+    }
+
+    /// 声音跟谁走：窗口 = 只抓该窗口所属进程，全屏 = 除 RaySpeak 外的全部桌面声音。
+    fn audio_target(&self) -> AudioTarget {
+        match self.window.and_then(raycapture::window_process_id) {
+            Some(pid) => AudioTarget::Process(pid),
+            None => AudioTarget::ExcludeSelf,
+        }
+    }
 }
 
 struct Session {
@@ -323,10 +375,13 @@ fn encode_size_for(resolution: u32, width: u32, height: u32) -> Option<(u32, u32
     Some((w, h))
 }
 
-/// 某个输出的原生尺寸（用来在建设备前先算出编码尺寸）。
-fn output_size(output: Option<u32>) -> Option<(u32, u32)> {
+/// 采集源的原生尺寸（用来在建设备前先算出编码尺寸）。
+fn source_size(params: &CaptureParams) -> Option<(u32, u32)> {
+    if let Some(window) = params.window {
+        return raycapture::window_size(window);
+    }
     let outputs = raycapture::gpu::list_outputs().ok()?;
-    let picked = match output {
+    let picked = match params.output {
         Some(index) => outputs.into_iter().find(|item| item.index == index),
         None => outputs.into_iter().find(|item| item.attached_to_desktop),
     }?;
@@ -338,6 +393,7 @@ fn capture_config(params: &CaptureParams, encode_size: Option<(u32, u32)>) -> Ca
         fps: params.fps,
         bitrate: params.bitrate,
         output: params.output,
+        window: params.window,
         encode_size,
         gop_length: params.fps,
         profile: Profile::Main,
@@ -393,6 +449,7 @@ fn refresh_info(
         level,
         driver_version: encoder.driver_version(),
         has_audio,
+        source_kind: params.source_kind().to_string(),
     };
     sps.is_some()
 }
@@ -419,6 +476,26 @@ pub async fn share_media_outputs() -> Result<Vec<OutputDto>, String> {
         .collect())
 }
 
+/// 列出可采集的窗口。
+#[tauri::command]
+pub async fn share_media_windows() -> Result<Vec<WindowDto>, String> {
+    let windows = tokio::task::spawn_blocking(raycapture::list_windows)
+        .await
+        .map_err(|e| error::code("media", "enum-failed", format!("枚举窗口失败：{e}")))?
+        .map_err(|e| error::code("media", "enum-failed", e.to_string()))?;
+    Ok(windows
+        .into_iter()
+        .map(|item| WindowDto {
+            hwnd: item.hwnd.to_string(),
+            title: item.title,
+            process_id: item.process_id,
+            process_name: item.process_name,
+            width: item.width,
+            height: item.height,
+        })
+        .collect())
+}
+
 #[tauri::command]
 pub async fn share_media_start(
     state: State<'_, Arc<MediaHost>>,
@@ -428,6 +505,7 @@ pub async fn share_media_start(
         fps: None,
         bitrate: None,
         output: None,
+        window: None,
         resolution: None,
         audio: None,
         uplink_cap: None,
@@ -439,6 +517,12 @@ pub async fn share_media_start(
         .uplink_cap
         .unwrap_or(DEFAULT_UPLINK_CAP)
         .clamp(4_000_000, 100_000_000);
+    let window = options.window.as_deref().map(parse_window).transpose()?;
+    if let Some(window) = window {
+        if raycapture::window_size(window).is_none() {
+            return Err(error::code("media", "window-gone", "这个窗口已经关闭了"));
+        }
+    }
     let params = CaptureParams {
         fps: options.fps.unwrap_or(60).clamp(15, 144),
         bitrate: options
@@ -447,9 +531,10 @@ pub async fn share_media_start(
             .clamp(1_000_000, 40_000_000),
         resolution: options.resolution.unwrap_or(0),
         output: options.output,
+        window,
     };
 
-    let encode_size = output_size(params.output)
+    let encode_size = source_size(&params)
         .and_then(|(w, h)| encode_size_for(params.resolution, w, h));
     // 编码器起步就用**受上行预算约束**的码率：没有观众时不会触发 refresh_bitrate，
     // 不夹住的话编码器会按档位码率（比如原画 60fps 的 33 Mbps）一直跑，
@@ -475,7 +560,7 @@ pub async fn share_media_start(
         encoder.driver_version()
     ));
 
-    // 等首帧拿真实 SPS。桌面完全静止时 DXGI 不出帧，这时按分辨率推 level 兜底。
+    // 等首帧拿真实 SPS。画面完全静止时采集不出帧，这时按分辨率推 level 兜底。
     let mut first = Vec::with_capacity(512 * 1024);
     let deadline = Instant::now() + FIRST_FRAME_TIMEOUT;
     let mut first_frame = None;
@@ -506,6 +591,7 @@ pub async fn share_media_start(
         level: String::new(),
         driver_version: encoder.driver_version(),
         has_audio: false,
+        source_kind: params.source_kind().to_string(),
     }));
     let fmtp = Arc::new(Mutex::new(String::new()));
     let has_sps = refresh_info(&encoder, &params, false, &info, &fmtp);
@@ -532,11 +618,13 @@ pub async fn share_media_start(
     let shared_params = Arc::new(Mutex::new(params.clone()));
 
     // 系统声音：失败就降级成纯画面，不能因为音频起不来而整个共享失败。
+    // 目标跟来源走：窗口只抓该窗口所属进程，全屏抓除 RaySpeak 外的全部桌面声音。
+    let audio_target = params.audio_target();
     let mut audio_tx = None;
     let mut audio_session = None;
     let mut audio_stop = None;
     if options.audio.unwrap_or(false) {
-        match AudioSession::start().await {
+        match AudioSession::start_with(audio_target).await {
             Ok(session) => {
                 let session = Arc::new(session);
                 let (tx, _) = broadcast::channel::<AudioPayload>(AUDIO_CHANNEL_CAPACITY);
@@ -551,7 +639,15 @@ pub async fn share_media_start(
                 audio_session = Some(session);
                 audio_stop = Some(stop);
                 info.lock().unwrap().has_audio = true;
-                state.log("系统声音已接入（WASAPI 进程回环 + Opus）");
+                state.log(match audio_target {
+                    AudioTarget::Process(pid) => {
+                        format!("系统声音已接入（只抓窗口所属进程 {pid}，WASAPI 进程回环 + Opus）")
+                    }
+                    AudioTarget::ExcludeSelf => {
+                        "系统声音已接入（除 RaySpeak 外的全部桌面声音，WASAPI 进程回环 + Opus）"
+                            .to_string()
+                    }
+                });
             }
             Err(e) => {
                 state.log(format!("系统声音不可用，本次共享只有画面：{e}"));
@@ -566,6 +662,12 @@ pub async fn share_media_start(
                 share.log(line);
             }
         }) as Arc<dyn Fn(String) + Send + Sync>
+    };
+    let ended = {
+        let app = state.app.clone();
+        Arc::new(move || {
+            let _ = app.emit("ts://share-capture-ended", ());
+        }) as Arc<dyn Fn() + Send + Sync>
     };
 
     spawn_capture(CaptureContext {
@@ -584,6 +686,7 @@ pub async fn share_media_start(
         keyframe: Arc::clone(&keyframe),
         first_frame: first_frame.map(|_| first),
         log: logger,
+        ended,
     });
 
     let ice_servers = options
@@ -633,6 +736,7 @@ pub fn share_media_stop(state: State<'_, Arc<MediaHost>>) {
 }
 
 /// 共享中改画质：码率、帧率、分辨率档位都能立刻生效，观众不用重新连接。
+/// 换来源（显示器 / 窗口）会重建采集链路；声音目标跟着来源一起换。
 #[tauri::command]
 pub fn share_media_reconfigure(
     state: State<'_, Arc<MediaHost>>,
@@ -641,6 +745,13 @@ pub fn share_media_reconfigure(
     let session = state
         .session()
         .ok_or_else(|| error::code("media", "not-running", "媒体链路未启动"))?;
+    let window = options.window.as_deref().map(parse_window).transpose()?;
+    if let Some(window) = window {
+        if raycapture::window_size(window).is_none() {
+            return Err(error::code("media", "window-gone", "这个窗口已经关闭了"));
+        }
+    }
+    let previous = session.params.lock().unwrap().clone();
     {
         let mut params = session.params.lock().unwrap();
         if let Some(fps) = options.fps {
@@ -649,12 +760,22 @@ pub fn share_media_reconfigure(
         if let Some(resolution) = options.resolution {
             params.resolution = resolution;
         }
-        if let Some(output) = options.output {
+        // 来源是互斥的：给了窗口就清掉显示器，反之亦然。
+        if let Some(window) = window {
+            params.window = Some(window);
+        } else if let Some(output) = options.output {
             params.output = Some(output);
+            params.window = None;
         }
         if let Some(bitrate) = options.bitrate {
             params.bitrate = bitrate.clamp(1_000_000, 40_000_000);
         }
+    }
+    // 来源变了：声音目标也要跟着换（窗口只抓它所属进程，全屏抓除自身外的全部）。
+    // 换的是采集线程，广播通道不变，所以观众不用重连。
+    let current = session.params.lock().unwrap().clone();
+    if previous.window != current.window || previous.output != current.output {
+        restart_audio(&session, &state);
     }
     // 码率立刻生效；帧率与分辨率由采集线程看到 generation 变化后处理。
     session.refresh_bitrate();
@@ -675,6 +796,49 @@ pub fn share_media_reconfigure(
         bitrate as f64 / 1e6
     ));
     Ok(info)
+}
+
+/// 按当前来源重启声音采集。广播通道沿用原来的，观众端不受影响。
+fn restart_audio(session: &Arc<Session>, host: &Arc<MediaHost>) {
+    let Some(tx) = session.audio.clone() else {
+        return;
+    };
+    let target = session.params.lock().unwrap().audio_target();
+    let session = Arc::clone(session);
+    let app = host.app.clone();
+    tauri::async_runtime::spawn(async move {
+        let log = |line: String| {
+            if let Some(share) = app.try_state::<Arc<super::ShareManager>>() {
+                share.log(line);
+            }
+        };
+        if let Some(stop) = session.audio_stop.lock().unwrap().take() {
+            let _ = stop.send(());
+        }
+        let old = session.audio_session.lock().unwrap().take();
+        if let Some(old) = old {
+            old.stop().await;
+        }
+        match AudioSession::start_with(target).await {
+            Ok(next) => {
+                let next = Arc::new(next);
+                let (stop, stop_rx) = oneshot::channel();
+                spawn_audio(
+                    Arc::clone(&next),
+                    tx,
+                    stop_rx,
+                    Arc::clone(&session.paused),
+                );
+                *session.audio_session.lock().unwrap() = Some(next);
+                *session.audio_stop.lock().unwrap() = Some(stop);
+                log(match target {
+                    AudioTarget::Process(pid) => format!("声音已切到窗口所属进程 {pid}"),
+                    AudioTarget::ExcludeSelf => "声音已切到全屏（除 RaySpeak 外的全部桌面声音）".to_string(),
+                });
+            }
+            Err(e) => log(format!("切换声音来源失败，本次只有画面：{e}")),
+        }
+    });
 }
 
 #[tauri::command]
@@ -882,6 +1046,8 @@ struct CaptureContext {
     keyframe: Arc<AtomicBool>,
     first_frame: Option<Vec<u8>>,
     log: Arc<dyn Fn(String) + Send + Sync>,
+    /// 采集来源结束（窗口被关掉）时通知前端收尾。
+    ended: Arc<dyn Fn() + Send + Sync>,
 }
 
 /// 广播一帧并累加计数。
@@ -938,7 +1104,7 @@ fn spawn_capture(mut ctx: CaptureContext) {
                 continue;
             }
 
-            // 画质档位变了：帧率或分辨率要重建编码器，码率走运行时重配。
+            // 画质档位或来源变了：帧率/分辨率/来源要重建编码器，码率走运行时重配。
             let generation = ctx.generation.load(Ordering::Relaxed);
             if generation != applied_generation {
                 applied_generation = generation;
@@ -946,6 +1112,7 @@ fn spawn_capture(mut ctx: CaptureContext) {
                 if wanted.fps != ctx.params.fps
                     || wanted.resolution != ctx.params.resolution
                     || wanted.output != ctx.params.output
+                    || wanted.window != ctx.params.window
                 {
                     match rebuild_encoder(&mut ctx, &wanted) {
                         Ok(()) => {
@@ -1034,8 +1201,8 @@ fn spawn_capture(mut ctx: CaptureContext) {
                     ctx.counters.timeouts.fetch_add(1, Ordering::Relaxed);
                 }
                 Err(raycapture::CaptureError::AccessLost(_)) => {
-                    // 改了显示器分辨率 / 切换显示器 / 锁屏：丢掉整条链路重建。
-                    (ctx.log)("桌面复制会话失效（改分辨率 / 锁屏 / 换显示器），尝试重建".into());
+                    // 改了显示器分辨率 / 切换显示器 / 锁屏 / 窗口改了大小：丢掉整条链路重建。
+                    (ctx.log)("采集会话失效（改分辨率 / 锁屏 / 换显示器 / 窗口改大小），尝试重建".into());
                     if failures >= MAX_REBUILD_ATTEMPTS {
                         (ctx.log)("连续重建失败，媒体链路停止".into());
                         break;
@@ -1056,6 +1223,12 @@ fn spawn_capture(mut ctx: CaptureContext) {
                         }
                     }
                 }
+                Err(raycapture::CaptureError::SourceEnded(reason)) => {
+                    // 被共享的窗口关掉了：重建没有意义，直接收尾并让界面停止共享。
+                    (ctx.log)(format!("采集来源已结束：{reason}"));
+                    (ctx.ended)();
+                    break;
+                }
                 Err(e) => {
                     (ctx.log)(format!("采集出错，媒体链路停止：{e}"));
                     break;
@@ -1070,7 +1243,7 @@ fn spawn_capture(mut ctx: CaptureContext) {
 /// 必须先释放旧的：同一个输出上不能同时存在两个桌面复制会话。
 /// 重建后第一帧就是带新 SPS/PPS 的 IDR，观众按带内参数集直接切分辨率。
 fn rebuild_encoder(ctx: &mut CaptureContext, params: &CaptureParams) -> Result<(), String> {
-    let size = output_size(params.output)
+    let size = source_size(params)
         .and_then(|(w, h)| encode_size_for(params.resolution, w, h));
     let config = capture_config(params, size);
     let has_audio = ctx.info.lock().unwrap().has_audio;

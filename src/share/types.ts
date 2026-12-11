@@ -41,7 +41,11 @@ export interface ShareQuality {
   resolution: number
   frameRate: number
   bitrateMbps: number
-  /** 共享系统声音（WASAPI 进程回环，排除 RaySpeak 自身） */
+  /**
+   * 共享声音。抓什么声音由**采集来源**决定：
+   * - 整个屏幕：除 RaySpeak 自身外的全部桌面声音；
+   * - 某个窗口：只抓该窗口所属进程（及其子进程）的声音。
+   */
   systemAudio: boolean
 }
 
@@ -202,6 +206,8 @@ export interface ShareState {
   /** 房间内其他人的共享 */
   remote: ShareSessionInfo[]
   sources: ShareCaptureSource[]
+  /** 可共享的窗口（WGC）；只在切到「窗口」时枚举，避免无谓的窗口遍历 */
+  windows: ShareCaptureSource[]
   /** 控制面日志（脱敏后） */
   logs: string[]
 }

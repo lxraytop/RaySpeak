@@ -7884,6 +7884,79 @@ textarea::placeholder {
   gap: 10px;
 }
 
+/* 来源切换（整个屏幕 / 指定窗口）：放在页签之外，它决定采集什么、声音怎么抓 */
+.share-source-seg {
+  display: flex;
+  gap: 2px;
+  padding: 2px;
+  border-radius: 9px;
+  background: var(--panel-soft);
+  border: 1px solid var(--line);
+}
+
+.share-source-seg button {
+  flex: 1;
+  height: 26px;
+  padding: 0 10px;
+  border-radius: 7px;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--soft);
+  cursor: pointer;
+}
+
+.share-source-seg button.active {
+  color: var(--accent);
+  background: var(--accent-soft);
+  box-shadow: inset 0 0 0 1px var(--accent-line);
+}
+
+.share-source-seg button:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+
+.share-field-wide {
+  flex: 1 1 100%;
+  min-width: 0;
+}
+
+.share-field-wide select {
+  width: 100%;
+  max-width: 100%;
+}
+
+.share-field > span {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.share-inline-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  height: 18px;
+  padding: 0 6px;
+  border-radius: 999px;
+  border: 1px solid var(--line);
+  background: var(--panel-soft);
+  color: var(--soft);
+  font-size: 10px;
+  cursor: pointer;
+}
+
+.share-inline-btn:hover:not(:disabled) {
+  color: var(--accent);
+  border-color: var(--accent-line);
+}
+
+.share-inline-btn:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+
 .share-presets {
   display: flex;
   gap: 6px;

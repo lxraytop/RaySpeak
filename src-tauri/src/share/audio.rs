@@ -1,9 +1,13 @@
-// 系统音频采集（WASAPI 进程回环，排除 RaySpeak 自身）。
+// 系统音频采集（WASAPI 进程回环）。
 //
 // 用 `ActivateAudioInterfaceAsync` + `AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK`
-// 激活一个「虚拟回环设备」，`ProcessTree` 设为 EXCLUDE 并传本进程 ID：
-// 这样拿到的是「除 RaySpeak 进程树以外」的所有桌面声音——包括游戏、播放器、
-// 浏览器，而 RaySpeak 自己播放的队友语音不会被二次采集，避免观众听到回声。
+// 激活一个「虚拟回环设备」，按共享来源选模式：
+//
+// - **整个屏幕**：`ProcessTree` 设为 EXCLUDE 并传本进程 ID——拿到的是「除 RaySpeak
+//   进程树以外」的所有桌面声音（游戏、播放器、浏览器），而 RaySpeak 自己播放的
+//   队友语音不会被二次采集，避免观众听到回声。
+// - **单个窗口**：INCLUDE 目标窗口所属的进程树——只抓这个应用的声音，桌面上其他
+//   声音一概不进上行。
 //
 // 采集线程把交织的 f32 样本放进环形缓冲，前端按 ~20ms 拉取后转成
 // `AudioData`（f32-planar）喂给 `MediaStreamTrackGenerator`。
@@ -26,7 +30,8 @@ use windows::Win32::Media::Audio::{
     AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY,
     AUDIOCLIENT_ACTIVATION_PARAMS, AUDIOCLIENT_ACTIVATION_PARAMS_0,
     AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK, AUDIOCLIENT_PROCESS_LOOPBACK_PARAMS,
-    PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE, VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK,
+    PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE,
+    PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE, VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK,
     WAVEFORMATEX,
 };
 use windows::Win32::System::Com::{
@@ -46,6 +51,15 @@ const BYTES_PER_SAMPLE: u16 = 4;
 /// 2 秒的环形缓冲：前端暂停取帧时不至于无限增长。
 const MAX_BUFFERED_SAMPLES: usize = SAMPLE_RATE as usize * CHANNELS as usize * 2;
 
+/// 采集哪一路声音。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AudioTarget {
+    /// 整个屏幕：除 RaySpeak 自身进程树以外的所有桌面声音。
+    ExcludeSelf,
+    /// 单个窗口：只抓该窗口所属进程（及其子进程）的声音。
+    Process(u32),
+}
+
 #[derive(Serialize, Clone, Copy)]
 #[serde(rename_all = "camelCase")]
 pub struct AudioInfo {
@@ -62,6 +76,10 @@ pub struct AudioSession {
 
 impl AudioSession {
     pub async fn start() -> Result<Self, String> {
+        Self::start_with(AudioTarget::ExcludeSelf).await
+    }
+
+    pub async fn start_with(target: AudioTarget) -> Result<Self, String> {
         let stop = Arc::new(AtomicBool::new(false));
         let samples = Arc::new(Mutex::new(VecDeque::with_capacity(MAX_BUFFERED_SAMPLES)));
         let (ready_tx, ready_rx) = std::sync::mpsc::channel::<Result<(), String>>();
@@ -70,7 +88,7 @@ impl AudioSession {
             let stop = stop.clone();
             let samples = samples.clone();
             std::thread::spawn(move || {
-                run_capture(stop, samples, ready_tx);
+                run_capture(stop, samples, ready_tx, target);
             })
         };
 
@@ -209,10 +227,11 @@ fn run_capture(
     stop: Arc<AtomicBool>,
     samples: Arc<Mutex<VecDeque<f32>>>,
     ready: std::sync::mpsc::Sender<Result<(), String>>,
+    target: AudioTarget,
 ) {
     let com = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
     let ok = com.is_ok();
-    let result = activate_and_capture(&stop, &samples, &ready);
+    let result = activate_and_capture(&stop, &samples, &ready, target);
     if let Err(error) = result {
         let _ = ready.send(Err(error));
     }
@@ -225,6 +244,7 @@ fn activate_and_capture(
     stop: &Arc<AtomicBool>,
     samples: &Arc<Mutex<VecDeque<f32>>>,
     ready: &std::sync::mpsc::Sender<Result<(), String>>,
+    target: AudioTarget,
 ) -> Result<(), String> {
     let done = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
     let client_slot = Arc::new(Mutex::new(None));
@@ -236,13 +256,21 @@ fn activate_and_capture(
     }
     .into();
 
-    let process_id = unsafe { GetCurrentProcessId() };
+    // 全屏 = 排除本进程树（否则队友语音会被二次采集，观众听到回声）；
+    // 窗口 = 只包含该窗口所属的进程树。
+    let (process_id, loopback_mode) = match target {
+        AudioTarget::ExcludeSelf => (
+            unsafe { GetCurrentProcessId() },
+            PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE,
+        ),
+        AudioTarget::Process(pid) => (pid, PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE),
+    };
     let params = AUDIOCLIENT_ACTIVATION_PARAMS {
         ActivationType: AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK,
         Anonymous: AUDIOCLIENT_ACTIVATION_PARAMS_0 {
             ProcessLoopbackParams: AUDIOCLIENT_PROCESS_LOOPBACK_PARAMS {
                 TargetProcessId: process_id,
-                ProcessLoopbackMode: PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE,
+                ProcessLoopbackMode: loopback_mode,
             },
         },
     };

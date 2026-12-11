@@ -30,6 +30,15 @@ pub enum CaptureError {
     #[error("采集会话已失效（桌面分辨率变化 / 切换显示器 / 锁屏），需要重建：{0}")]
     AccessLost(String),
 
+    #[error("窗口 {0:#x} 不存在或已关闭")]
+    WindowNotFound(isize),
+
+    #[error("窗口采集失败：{0}")]
+    WindowCapture(String),
+
+    #[error("采集来源已结束：{0}")]
+    SourceEnded(String),
+
     #[error("不支持的参数：{0}")]
     InvalidArgument(String),
 }

@@ -10,10 +10,10 @@
 // 会话列表必须可重播（`probe` → `announce`），否则后进房间的人看不到已有共享；
 // 房间断开（房主关掉、服务端挂掉）必须同时收尾共享与观看。
 
-import { isTauri, protocol } from '../protocol'
+import { isTauri, listenEvent, protocol } from '../protocol'
 import { shareConfig } from './config'
 import { classifyShareFailure } from './failure'
-import { HostShare } from './host'
+import { HostShare, type ShareSourceSelection } from './host'
 import { EMPTY_LINK, ShareLink, roomFor, type IncomingLink } from './signaling'
 import { normalizeQuality } from './quality'
 import { decodeSignal, encodeSignal, type SignalMessage } from './signals'
@@ -74,6 +74,7 @@ class ShareClient {
     peers: [],
     remote: [],
     sources: [],
+    windows: [],
     logs: [],
   }
 
@@ -178,6 +179,15 @@ class ShareClient {
       if (logs.length) this.set({ logs: logs.slice(-120) })
     } catch {
       /* 事件通道不可用时仍可手动刷新 */
+    }
+    // 采集来源结束（共享的窗口被关掉）：Rust 侧已经收尾，这里把会话状态同步成「已结束」。
+    try {
+      const unlisten = await listenEvent('ts://share-capture-ended', () => {
+        void this.host.handleCaptureEnded()
+      })
+      this.disposers.push(unlisten)
+    } catch {
+      /* 没有事件通道时窗口关闭只会表现为画面停住 */
     }
   }
 
@@ -286,12 +296,13 @@ class ShareClient {
   // ---------- 来源 ----------
 
   /**
-   * 采集来源是 **DXGI 显示器输出**（Rust 侧枚举）。粒度就是显示器，没有「选窗口」。
+   * 采集来源：显示器（DXGI 输出）与窗口（WGC），都由 Rust 侧枚举。
+   * 窗口列表只在需要时现取——它要遍历全部顶层窗口，比枚举输出贵。
    */
   async refreshSources(): Promise<ShareCaptureSource[]> {
     await this.init()
     if (!isTauri) {
-      this.set({ sources: [] })
+      this.set({ sources: [], windows: [] })
       return []
     }
     const outputs = await protocol.shareMediaOutputs().catch(() => [])
@@ -309,11 +320,27 @@ class ShareClient {
     return sources
   }
 
+  /** 枚举可共享的窗口（只在用户切到「窗口」时调用）。 */
+  async refreshWindows(): Promise<ShareCaptureSource[]> {
+    if (!isTauri) return []
+    const windows = await protocol.shareMediaWindows().catch(() => [])
+    const list: ShareCaptureSource[] = windows.map((item) => ({
+      id: `window:${item.hwnd}`,
+      name: item.processName ? `${item.title}（${item.processName}）` : item.title,
+      kind: 'window' as const,
+      width: item.width,
+      height: item.height,
+      primary: false,
+    }))
+    this.set({ windows: list })
+    return list
+  }
+
   // ---------- 共享者 ----------
 
   async startShare(
     quality: ShareQuality,
-    options: StartShareOptions & { pin?: string; output?: number } = {},
+    options: StartShareOptions & { pin?: string } & ShareSourceSelection = {},
   ): Promise<ShareFailure | null> {
     if (this.state.host.phase === 'live' || this.state.host.phase === 'starting') return null
     const pin = (options.pin ?? '').trim()
@@ -326,9 +353,14 @@ class ShareClient {
     return this.host.start(next, options)
   }
 
-  /** 共享中换显示器（`output` 为 DXGI 输出序号）。 */
-  async switchSource(output?: number) {
-    return this.host.switchSource({ output })
+  /** 共享中换来源：显示器（`output`）或窗口（`window`）。 */
+  async switchSource(selection: ShareSourceSelection = {}) {
+    return this.host.switchSource(selection)
+  }
+
+  /** Rust 侧通知「采集来源已经结束」（窗口被关掉了）：共享自动收尾。 */
+  async handleCaptureEnded() {
+    await this.host.handleCaptureEnded()
   }
 
   pauseShare() {

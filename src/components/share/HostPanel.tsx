@@ -6,6 +6,7 @@ import type {
   ShareCaptureSource,
   ShareProvider,
   ShareQuality,
+  SourceKind,
 } from '../../share/types'
 import type { ShareConfig } from '../../share/config'
 import { ShareSettings } from './ShareSettings'
@@ -14,7 +15,7 @@ import { StatusPill } from './StatusPill'
 /**
  * 「我要共享」侧栏。
  *
- * 只放共享者真正会用的东西：画质、开始/停止、邀请码、观众、房间。
+ * 只放共享者真正会用的东西：来源（屏幕/窗口）、画质、开始/停止、邀请码、观众、房间。
  * 信令方式、中继、STUN/TURN、PIN、诊断都在「高级设置」里——它们是「配一次就不动」
  * 的东西，摆在主流程里只会让人不知道该先点哪个。
  */
@@ -24,7 +25,11 @@ export function HostPanel({
   provider,
   config,
   sources,
+  windows,
+  kind,
   output,
+  windowId,
+  windowsLoading,
   busy,
   inviteCode,
   lanOnly,
@@ -34,7 +39,10 @@ export function HostPanel({
   onStop,
   onCopyInvite,
   onChangeQuality,
+  onChangeKind,
   onChangeOutput,
+  onChangeWindow,
+  onRefreshWindows,
   onLeaveRoom,
 }: {
   host: HostState
@@ -42,7 +50,11 @@ export function HostPanel({
   provider: ShareProvider
   config: ShareConfig
   sources: ShareCaptureSource[]
+  windows: ShareCaptureSource[]
+  kind: SourceKind
   output?: number
+  windowId?: string
+  windowsLoading?: boolean
   busy: string
   /** 当前邀请码；空串表示还没有可发的码 */
   inviteCode: string
@@ -53,7 +65,10 @@ export function HostPanel({
   onStop: () => void
   onCopyInvite: () => void
   onChangeQuality: (quality: ShareQuality) => void
+  onChangeKind: (kind: SourceKind) => void
   onChangeOutput: (index: number) => void
+  onChangeWindow: (hwnd: string) => void
+  onRefreshWindows: () => void
   onLeaveRoom: () => void
 }) {
   const live = host.phase === 'live'
@@ -72,10 +87,17 @@ export function HostPanel({
         <ShareSettings
           quality={config.quality}
           sources={sources}
+          windows={windows}
+          kind={kind}
           output={output != null ? `output:${output}` : sources[0]?.id}
+          windowId={windowId}
+          windowsLoading={windowsLoading}
           disabled={starting}
           onChange={onChangeQuality}
+          onChangeKind={onChangeKind}
           onChangeOutput={onChangeOutput}
+          onChangeWindow={onChangeWindow}
+          onRefreshWindows={onRefreshWindows}
         />
 
         {live || starting ? (
