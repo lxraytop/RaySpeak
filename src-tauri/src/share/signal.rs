@@ -645,8 +645,14 @@ fn spawn_remote(
         }
         match result {
             Ok(()) => server.patch(|status| {
+                // 中继拒绝时会先发一帧 `error`（房间没人、已有房主、口令不对），
+                // 然后立刻断开连接。这里的「连接已断开」会把真正的原因盖掉，
+                // 用户只看到一句没头没尾的断开提示——已经进 `error` 就别再覆盖。
+                if status.phase == "error" {
+                    return;
+                }
                 status.phase = "off".into();
-                status.error = Some("信令连接已断开".into());
+                status.error = Some(error::server("disconnected", "信令连接已断开"));
             }),
             Err(message) => server.patch(|status| {
                 status.phase = "error".into();
@@ -765,9 +771,24 @@ fn handle_server_frame(server: &Arc<SignalServer>, me: &str, url: &str, text: &s
                 .and_then(|v| v.as_str())
                 .unwrap_or("信令服务拒绝")
                 .to_string();
+            // 中继会带稳定的 `code`（`room/unknown`、`room/host-exists`、`room/pin`、
+            // `room/full`）。原样透传成 `server/<reason>`，界面才能给出对症的排障清单，
+            // 而不是所有拒绝都叫「信令服务拒绝」。
+            let reason = value
+                .get("code")
+                .and_then(|v| v.as_str())
+                .and_then(|code| code.split_once('/'))
+                .map(|(_, reason)| reason.to_string())
+                .filter(|reason| {
+                    !reason.is_empty()
+                        && reason
+                            .chars()
+                            .all(|c| c.is_ascii_lowercase() || c == '-')
+                })
+                .unwrap_or_else(|| "room-denied".to_string());
             server.patch(|status| {
                 status.phase = "error".into();
-                status.error = Some(error::server("room-denied", message));
+                status.error = Some(error::server(&reason, message));
             });
         }
         _ => {}

@@ -1,12 +1,16 @@
-// 共享配置：控制面提供方、自建中继、ICE、画质档位。
+// 共享配置：控制面提供方、公网中继、ICE、画质档位。
 //
 // 与 Piik 的对应关系：
-// - `provider=local` ↔ Piik App 自带房间服务（房主一开就监听端口，观众用邀请码连）；
 // - `provider=relay` ↔ 自建 Piik Server（这里用 `server/share-relay` 或任意实现）；
+// - `provider=local` ↔ Piik App 自带房间服务（房主一开就监听端口，观众用邀请码连）；
 // - `ice` ↔ Piik 的 STUN 配置（自建站点还可以给出 TURN 作为兜底）；
 // - `maxViewers` ↔ Piik 房间的观众上限（默认 20）。
 //
-// 配置独立存 localStorage（`rayspeak.share.v3`）：共享层是单例，设置页与共享页
+// **默认是 `relay`**：屏幕共享的主要场景是异地，本机信令的邀请码里是内网地址，
+// 外地朋友根本路由不到。中继只转发 SDP/ICE 几 KB 的字符串，看不到也解不开画面，
+// 媒体面始终是 WebRTC 点对点 + STUN 打洞。
+//
+// 配置独立存 localStorage（`rayspeak.share.v4`）：共享层是单例，设置页与共享页
 // 都订阅同一份配置，避免「设置页改了但共享页还在用旧值」。
 
 import { normalizeQuality } from './quality'
@@ -41,14 +45,25 @@ export interface ShareConfig {
   ice: IceConfig
 }
 
-const KEY = 'rayspeak.share.v3'
+const KEY = 'rayspeak.share.v4'
+/** 上一版存储键：默认还是「本机信令」，迁移时要把提供方换成公网中继。 */
+const LEGACY_KEY = 'rayspeak.share.v3'
 
 const STUN_PRESETS = ['stun:stun.cloudflare.com:3478', 'stun:stun.l.google.com:19302']
 
+/**
+ * 内置的公网中继地址。
+ *
+ * 屏幕共享默认必须能跨网络：控制面只转发 SDP/ICE 几 KB 的字符串，看不到也解不开
+ * 画面（媒体面始终是 WebRTC 点对点 + STUN 打洞）。所以默认走这台中继，
+ * 「本机信令」降级成显式选项——它只适合双方在同一局域网的情况。
+ */
+export const DEFAULT_RELAY_URL = 'ws://150.109.229.235:8787/ws'
+
 export const DEFAULT_CONFIG: ShareConfig = {
-  provider: 'local',
+  provider: 'relay',
   signalPort: 7980,
-  relayUrl: '',
+  relayUrl: DEFAULT_RELAY_URL,
   relayToken: '',
   relayRoom: '',
   maxViewers: 20,
@@ -98,10 +113,14 @@ function normalizeConfig(raw: unknown): ShareConfig {
     ? value.ice.stun.filter((item): item is string => typeof item === 'string' && isStunUrl(item))
     : []
   const turn = typeof value.ice?.turn === 'string' && isTurnUrl(value.ice.turn) ? value.ice.turn : ''
+  const provider = value.provider === 'local' ? 'local' : 'relay'
+  const relayUrl = typeof value.relayUrl === 'string' ? value.relayUrl.trim().slice(0, 200) : ''
   return {
-    provider: value.provider === 'relay' ? 'relay' : 'local',
+    provider,
     signalPort: Math.min(65535, Math.max(1024, Number(value.signalPort) || 7980)),
-    relayUrl: typeof value.relayUrl === 'string' ? value.relayUrl.slice(0, 200) : '',
+    // 选了中继却把地址清空 = 死路一条（开房会直接报「还没有配置自建中继地址」）。
+    // 回落内置地址，让「想用中继」永远能开得出房间。
+    relayUrl: provider === 'relay' ? relayUrl || DEFAULT_RELAY_URL : relayUrl,
     relayToken: typeof value.relayToken === 'string' ? value.relayToken.slice(0, 128) : '',
     relayRoom: typeof value.relayRoom === 'string' ? value.relayRoom.trim().slice(0, 64) : '',
     maxViewers: Math.min(20, Math.max(1, Number(value.maxViewers) || 20)),
@@ -125,8 +144,22 @@ function read(): ShareConfig {
   // 会把 provider 之类的默认值丢掉（曾经因此「默认提供方」永远回落到旧值）。
   try {
     const raw = localStorage.getItem(KEY)
-    if (!raw) return normalizeConfig(DEFAULT_CONFIG)
-    return normalizeConfig(JSON.parse(raw))
+    if (raw) return normalizeConfig(JSON.parse(raw))
+    // v3 的默认是「本机信令」：老用户升上来以后邀请码里仍然是内网地址，
+    // 异地一律连不上。这里把 v3 一律迁到中继（用户之后仍可手动切回本机）。
+    const legacy = localStorage.getItem(LEGACY_KEY)
+    if (legacy) {
+      const parsed = JSON.parse(legacy) as Partial<ShareConfig>
+      const migrated = normalizeConfig({
+        ...parsed,
+        provider: 'relay',
+        relayUrl: parsed.relayUrl?.trim() || DEFAULT_RELAY_URL,
+      })
+      localStorage.setItem(KEY, JSON.stringify(migrated))
+      localStorage.removeItem(LEGACY_KEY)
+      return migrated
+    }
+    return normalizeConfig(DEFAULT_CONFIG)
   } catch {
     return normalizeConfig(DEFAULT_CONFIG)
   }

@@ -1,6 +1,6 @@
 import { Activity, Gauge, Lock, Server, X } from 'lucide-react'
 import { Suspense, lazy, useEffect, useState } from 'react'
-import { DEFAULT_CONFIG, isStunUrl, isTurnUrl, type ShareConfig } from '../../share/config'
+import { DEFAULT_CONFIG, DEFAULT_RELAY_URL, isStunUrl, isTurnUrl, type ShareConfig } from '../../share/config'
 import type { HostState, LinkStatus, ShareProvider, ViewerState } from '../../share/types'
 
 // 诊断面板只在展开时才加载，平时不占主包体积。
@@ -81,17 +81,6 @@ export function ShareAdvancedDrawer({
               信令方式
             </div>
             <div className="share-provider" role="radiogroup" aria-label="信令方式">
-              <label className={provider === 'local' ? 'selected' : ''}>
-                <input
-                  type="radio"
-                  name="share-provider"
-                  checked={provider === 'local'}
-                  disabled={locked}
-                  onChange={() => onProvider('local')}
-                />
-                <b>本机信令（自带服务端）</b>
-                <span>房主一开就监听端口，好友用邀请码直连，不需要额外部署</span>
-              </label>
               <label className={provider === 'relay' ? 'selected' : ''}>
                 <input
                   type="radio"
@@ -100,8 +89,19 @@ export function ShareAdvancedDrawer({
                   disabled={locked}
                   onChange={() => onProvider('relay')}
                 />
-                <b>自建中继</b>
-                <span>跨网络时把邀请码里的地址换成一个公网可访问的 WebSocket 中继</span>
+                <b>公网中继（默认）</b>
+                <span>外地朋友直接用邀请码就能进房间，不需要你们在同一局域网</span>
+              </label>
+              <label className={provider === 'local' ? 'selected' : ''}>
+                <input
+                  type="radio"
+                  name="share-provider"
+                  checked={provider === 'local'}
+                  disabled={locked}
+                  onChange={() => onProvider('local')}
+                />
+                <b>本机信令（仅同一局域网）</b>
+                <span>房主自己监听端口，不依赖任何服务器；邀请码里是内网地址，外地连不上</span>
               </label>
             </div>
             {locked && (
@@ -116,7 +116,7 @@ export function ShareAdvancedDrawer({
                   <span>中继地址</span>
                   <input
                     value={relayDraft}
-                    placeholder="wss://share.example.com:7980"
+                    placeholder={DEFAULT_RELAY_URL}
                     onChange={(event) => setRelayDraft(event.target.value)}
                     onBlur={() => onUpdateConfig({ relayUrl: relayDraft.trim() })}
                   />
@@ -134,7 +134,7 @@ export function ShareAdvancedDrawer({
             )}
             <p className="share-hint">
               信令只负责「谁在共享、能不能加入、SDP 怎么换」；画面始终是 WebRTC 点对点，
-              不经过这台服务端。
+              不经过这台服务端。中继没设口令时，房间号就是唯一的门禁——别用固定房间名。
             </p>
           </section>
 

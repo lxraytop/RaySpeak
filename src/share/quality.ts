@@ -117,12 +117,16 @@ export function screenBitrate(
   width = 0,
   height = 0,
 ): number {
-  if (quality.bitrateMbps) return quality.bitrateMbps * 1_000_000
+  // **必须返回整数**。JS 的浮点乘法会给出 `10321343.999999998` 这种值，
+  // Rust 侧 `bitrate: Option<u32>` 反序列化时直接报
+  // `invalid type: floating point …, expected u32`，整个 `share_media_start` 失败，
+  // 表现为「capture/failed」——窗口尺寸不是标准分辨率时必现。
+  if (quality.bitrateMbps) return Math.round(quality.bitrateMbps * 1_000_000)
   const megapixels = encodedPixels(quality, width, height) / 1_000_000
   const fps = resolveSendFps(quality, measuredFps)
   // 高帧率档多给 50%：同样像素数下每帧能用的码率变少，不加价文字会开始发糊。
   const mbps = megapixels * MBPS_PER_MEGAPIXEL * (fps > 30 ? 1.5 : 1)
-  return Math.min(MAX_MBPS, Math.max(MIN_MBPS, mbps)) * 1_000_000
+  return Math.round(Math.min(MAX_MBPS, Math.max(MIN_MBPS, mbps)) * 1_000_000)
 }
 
 /**

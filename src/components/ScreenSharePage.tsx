@@ -13,7 +13,7 @@ import { isPrivateSignalUrl, shareConfig, type ShareConfig } from '../share/conf
 import { needsFailureHelp } from '../share/failure'
 import { limitationText } from '../share/encode'
 import { screenBitrate } from '../share/quality'
-import { hostStatus, pathLabel, viewerStatus } from '../share/status'
+import { hostStatus, pathLabel, providerLabel, viewerStatus } from '../share/status'
 import type { ShareQuality, ShareSessionInfo, SourceKind } from '../share/types'
 import { decodeInvite, encodeInvite, type ShareInvite } from '../screenShareInvite'
 import { FailureDialog } from './share/FailureDialog'
@@ -279,7 +279,7 @@ export function ScreenSharePage({
           onToast(
             isPrivateSignalUrl(url)
               ? '已开始共享，邀请码已复制（内网地址：只有同一局域网的朋友能连上）'
-              : '已开始共享，邀请码已复制',
+              : '已开始共享，邀请码已复制，外地朋友直接粘贴即可加入',
           )
         } catch {
           onToast('已开始共享，邀请码在左侧面板里')
@@ -300,7 +300,7 @@ export function ScreenSharePage({
       // 内网地址发出去，对方大概率连不上还以为是软件坏了——复制时就提醒。
       onToast(
         lanOnly
-          ? '邀请码已复制，但里面是内网地址：只有同一局域网的朋友能连上，跨网络请先在「高级设置」里切到自建中继'
+          ? '邀请码已复制，但里面是内网地址：只有同一局域网的朋友能连上，跨网络请到「高级设置」把信令方式切回「公网中继」'
           : '邀请码已复制，发给好友即可',
       )
     } catch {
@@ -481,6 +481,13 @@ export function ScreenSharePage({
         <div className="share-status-row">
           {mode === 'host' && <StatusPill status={hostStatus(host)} />}
           {viewer.stage !== 'idle' && <StatusPill status={viewerStatus(viewer)} />}
+          {/* 信令通道常驻显示：用户最关心「异地能不能连」，这一格直接回答。 */}
+          {(link.phase === 'ready' || link.phase === 'listening') && (
+            <span className="share-status-detail">
+              信令 {providerLabel(provider)}
+              {lanOnly ? ' · 仅局域网' : ' · 跨网络可用'}
+            </span>
+          )}
           {host.phase === 'live' && (
             <span className="share-status-detail">
               {host.stats
@@ -499,7 +506,7 @@ export function ScreenSharePage({
           )}
           {viewer.transport && viewer.stage === 'playing' && (
             <span className="share-status-detail">
-              {pathLabel(viewer.transport.path)} · {viewer.transport.rttMs}ms ·{' '}
+              画面 {pathLabel(viewer.transport.path)} · {viewer.transport.rttMs}ms ·{' '}
               {viewer.transport.lostPercent}% 丢包
             </span>
           )}

@@ -43,7 +43,17 @@ const CODE_MESSAGE: Record<string, string> = {
   'server/bad-target': '对端标识无效',
   'server/too-large': '信令过大，服务器发送失败',
   'server/delivery-failed': '信令发送失败',
-  'server/disconnected': '与服务器的连接已断开',
+  'server/disconnected': '与信令服务的连接已断开',
+  'server/connect-failed': '连不上信令服务',
+  // 中继原样透传的拒绝原因（`server/<中继给的 reason>`）。
+  'server/unknown': '房间里还没有共享者',
+  'server/host-exists': '这个房间里已经有另一位共享者',
+  'server/full': '房间人数已满',
+  'server/pin': '中继口令不正确',
+  'server/room-denied': '信令服务拒绝了这次连接',
+  'server/bad-url': '信令地址无效（需要 ws:// 或 wss://）',
+  'server/bad-room': '房间号无效',
+  'server/listen-failed': '本机信令端口被占用，无法监听',
 
   'relay/offline': '自建中继尚未连接',
   'relay/auth': '中继拒绝了当前口令',
@@ -76,14 +86,15 @@ const CHECKS: Record<string, string[]> = {
     '声音失败不会中断画面，可以先继续共享。',
   ],
   server: [
-    '确认已经连上 TeamSpeak 服务器，并且在一个真实语音频道里。',
-    '控制面走服务器的文本消息通道；如果服务器禁用了私有消息或频道消息，改用自建中继。',
-    '切换频道后共享会结束，需要在新频道重新开始。',
+    '确认这台设备能访问公网中继（在「高级设置」里看地址是否填对）。',
+    '中继只转发信令，不转发画面；画面仍然需要 UDP 直连或 TURN 兜底。',
+    '提示「房间里还没有共享者」时，让对方先点「开始共享」再加入。',
   ],
   relay: [
-    '确认中继地址以 ws:// 或 wss:// 开头，并带上服务端监听的端口。',
+    '确认中继地址以 ws:// 或 wss:// 开头，并带上服务端监听的端口与路径（例如 /ws）。',
     '中继在 HTTPS 后面时要用 wss://（http 用 ws://），否则浏览器会以混合内容为由拒绝连接。',
-    '如果服务端设置了口令，客户端设置的 token 必须一致。',
+    '如果服务端设置了 SHARE_RELAY_TOKEN，客户端的房间 PIN 必须与它一致。',
+    '连不上时先在浏览器里打开中继的 /health，应返回一段 JSON。',
   ],
   session: [
     '让对方确认还在共享，并且没有切换频道或关闭共享。',
@@ -92,7 +103,7 @@ const CHECKS: Record<string, string[]> = {
   ],
   transport: [
     '双方都在 NAT 后面时依赖 STUN；公司网络或校园网常拦截 UDP，建议在设置里配置 TURN。',
-    '自建中继只转发信令，不转发画面；画面仍然需要 UDP 通路或 TURN。',
+    '公网中继只转发信令，不转发画面；画面仍然需要 UDP 通路或 TURN。',
     '换一台网络（例如手机热点）可以快速判断是不是网络策略的问题。',
   ],
 }

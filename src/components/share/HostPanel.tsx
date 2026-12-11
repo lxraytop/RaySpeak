@@ -1,5 +1,5 @@
 import { Copy, Link2, Loader2, MonitorUp, Square, Users, X } from 'lucide-react'
-import { hostStatus, linkStatus, pathLabel } from '../../share/status'
+import { hostStatus, linkStatus, pathLabel, providerLabel } from '../../share/status'
 import type {
   HostState,
   LinkStatus,
@@ -139,7 +139,7 @@ export function HostPanel({
             {lanOnly && (
               <p className="share-hint share-hint-warn">
                 <b>邀请码里是内网地址，只有同一局域网的朋友能连上。</b>
-                外地朋友会卡在「加入房间」。跨网络请到「高级设置」把信令方式切到自建中继。
+                外地朋友会卡在「加入房间」。到「高级设置」把信令方式切回「公网中继」。
               </p>
             )}
           </>
@@ -191,7 +191,7 @@ export function HostPanel({
           </div>
           <div>
             <span>信令</span>
-            <b>{provider === 'relay' ? '自建中继' : '本机'}</b>
+            <b>{providerLabel(provider)}</b>
           </div>
         </div>
         {link.error && <p className="share-error">{link.error}</p>}

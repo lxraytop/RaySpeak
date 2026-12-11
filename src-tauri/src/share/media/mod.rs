@@ -61,20 +61,25 @@ const MAX_REBUILD_ATTEMPTS: u32 = 5;
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MediaStartOptions {
+    #[serde(default, deserialize_with = "de_u32")]
     pub fps: Option<u32>,
     /// 单个观众的目标码率（bps）。
+    #[serde(default, deserialize_with = "de_u32")]
     pub bitrate: Option<u32>,
     /// 采集哪个显示器，`None` = 第一个已连接桌面的。
+    #[serde(default, deserialize_with = "de_u32")]
     pub output: Option<u32>,
     /// 采集某个窗口（HWND，十进制字符串）。给了就忽略 `output`。
     ///
     /// 用字符串而不是数字：HWND 在 64 位上是指针宽度，JSON 数字过不了 JS 的 2^53。
     pub window: Option<String>,
     /// 目标短边（像素）。`0` / `None` = 原画，不缩放。
+    #[serde(default, deserialize_with = "de_u32")]
     pub resolution: Option<u32>,
     /// 是否带系统声音。
     pub audio: Option<bool>,
     /// 上行总预算（bps），多观众时按人数平分。
+    #[serde(default, deserialize_with = "de_u32")]
     pub uplink_cap: Option<u32>,
     pub ice_servers: Option<Vec<IceServerInput>>,
 }
@@ -82,14 +87,54 @@ pub struct MediaStartOptions {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MediaReconfigureOptions {
+    #[serde(default, deserialize_with = "de_u32")]
     pub fps: Option<u32>,
+    #[serde(default, deserialize_with = "de_u32")]
     pub bitrate: Option<u32>,
     /// 目标短边（像素）。`0` = 原画。
+    #[serde(default, deserialize_with = "de_u32")]
     pub resolution: Option<u32>,
     /// 换一块显示器采集。
+    #[serde(default, deserialize_with = "de_u32")]
     pub output: Option<u32>,
     /// 换成某个窗口采集（HWND，十进制字符串）。给了就忽略 `output`。
     pub window: Option<String>,
+}
+
+/// 浮点 → `u32`：四舍五入，夹在范围内；非有限值或越界返回 `None`。
+fn round_u32(value: f64) -> Option<u32> {
+    let rounded = value.round();
+    (rounded.is_finite() && rounded >= 0.0 && rounded <= u32::MAX as f64).then_some(rounded as u32)
+}
+
+/// 容忍浮点的 `Option<u32>`。
+///
+/// 前端的码率是算出来的，JS 的浮点乘法会给出 `10321343.999999998` 这种值。
+/// serde 默认对 `u32` 直接报 `invalid type: floating point …, expected u32`，
+/// 整个命令因此失败、界面只显示一句没头没尾的 `capture/failed`
+/// （窗口尺寸不是标准分辨率时必现，标准分辨率恰好整除才没暴露）。
+///
+/// 这里统一四舍五入并夹到 `u32` 范围：宁可取整，也不能让一个 1e-9 的误差
+/// 把整条媒体链路判成启动失败。
+fn de_u32<'de, D>(deserializer: D) -> Result<Option<u32>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    use serde::de::Error as _;
+    let value = Option::<serde_json::Value>::deserialize(deserializer)?;
+    let Some(value) = value else {
+        return Ok(None);
+    };
+    let parsed = match value {
+        serde_json::Value::Number(number) => number.as_f64(),
+        // 字符串数字也接受：某些前端路径会把数字序列化成字符串。
+        serde_json::Value::String(text) => text.trim().parse::<f64>().ok(),
+        _ => None,
+    };
+    let parsed = parsed.ok_or_else(|| D::Error::custom("需要数字"))?;
+    round_u32(parsed).map(Some).ok_or_else(|| {
+        D::Error::custom(format!("数值超出 u32 范围：{parsed}"))
+    })
 }
 
 /// 解析前端传来的 HWND 字符串。
@@ -979,7 +1024,14 @@ pub fn share_media_stats(state: State<'_, Arc<MediaHost>>) -> MediaStats {
 }
 
 #[tauri::command]
-pub fn share_media_set_bitrate(state: State<'_, Arc<MediaHost>>, bitrate: u32) -> Result<(), String> {
+pub fn share_media_set_bitrate(
+    state: State<'_, Arc<MediaHost>>,
+    bitrate: f64,
+) -> Result<(), String> {
+    // 裸参数也走容错：命令参数是前端算出来的码率，同样可能是浮点。
+    let bitrate = round_u32(bitrate).ok_or_else(|| {
+        error::code("media", "bad-bitrate", format!("码率超出范围：{bitrate}"))
+    })?;
     let session = state
         .session()
         .ok_or_else(|| error::code("media", "not-running", "媒体链路未启动"))?;

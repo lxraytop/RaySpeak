@@ -18,7 +18,14 @@ export interface ShareInvite {
 }
 
 const PREFIX = 'RS3.'
-const URL_PATTERN = /^wss?:\/\/[^\s/]{3,200}$/i
+/**
+ * 信令地址：`ws://host:port` 或带路径的 `ws://host:port/ws`。
+ *
+ * 路径必须允许——中继服务端普遍挂在 `/ws` 上（`server/share-relay/server.mjs` 只在
+ * `/ws` 与 `/` 上接受 Upgrade）。早期这里用 `[^\s/]` 把路径整段拒掉，
+ * 结果内置中继地址 `ws://150.109.229.235:8787/ws` 生成的邀请码**自己都解不出来**。
+ */
+const URL_PATTERN = /^wss?:\/\/[^\s/]{3,200}(\/[^\s]{0,120})?$/i
 
 function toBase64Url(text: string): string {
   const bytes = new TextEncoder().encode(text)

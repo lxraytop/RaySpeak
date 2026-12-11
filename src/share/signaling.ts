@@ -9,11 +9,11 @@
 // 永远拼不齐——这正是「一直卡在正在连接共享者」的根因。WebSocket 一条 offer 就是一个帧。
 
 import { isTauri, listenEvent, protocol } from '../protocol'
-import { isRelayUrl, relaySocketUrl, shareConfig } from './config'
+import { isPrivateSignalUrl, isRelayUrl, relaySocketUrl, shareConfig } from './config'
 import type { LinkPeer, LinkStatus, ShareProvider } from './types'
 
 export const EMPTY_LINK: LinkStatus = {
-  provider: 'local',
+  provider: 'relay',
   phase: 'off',
   room: '',
   selfId: '',
@@ -30,6 +30,8 @@ export type IncomingLink = {
   provider?: string
   phase?: string
   role?: string
+  /** 本机是不是就是信令服务端（房主监听端口）。中继模式下房主也是远端成员。 */
+  localServer?: boolean
   room: string
   selfId: string
   hostId: string
@@ -170,14 +172,17 @@ export class ShareLink {
    * 按角色开房间。
    *
    * - 房主（`provider=local`）：本机监听 `signalPort`，房间名来自邀请码；
-   * - 房主（`provider=relay`）：仍然是房主，但把服务端换成自建地址；
+   * - 房主（`provider=relay`）：仍然是房主，但把服务端换成公网中继地址；
    * - 观众：`url` 来自邀请码（房主那张卡会显示自己的地址）。
+   *
+   * 三条路都在返回前等到真正就绪：中继模式下 `share_signal_start` 只是发起连接，
+   * 不等握手的话上层立刻「开始共享」会判定控制面没准备好。
    */
   async host(room: string, name: string, pin: string): Promise<LinkStatus> {
     const config = shareConfig.get()
     const url = config.provider === 'relay' ? relaySocketUrl(config.relayUrl) : null
     if (config.provider === 'relay' && !isRelayUrl(config.relayUrl)) {
-      throw new Error('relay/offline|还没有配置自建中继地址')
+      throw new Error('relay/offline|还没有配置公网中继地址')
     }
     // 自建中继时房主也要以 host 身份加入同一个房间。
     const status: IncomingLink = await protocol.shareSignalStart({
@@ -189,7 +194,7 @@ export class ShareLink {
       port: config.provider === 'relay' ? null : config.signalPort,
     })
     this.onLink(status)
-    return this.status
+    return this.waitForReady()
   }
 
   async join(room: string, url: string, name: string, pin: string): Promise<LinkStatus> {
@@ -202,7 +207,7 @@ export class ShareLink {
       port: null,
     })
     this.onLink(status)
-    return this.status
+    return this.waitForReady()
   }
 
   async leave() {
@@ -211,6 +216,34 @@ export class ShareLink {
     this.lastKey = ''
     this.handlers?.link(this.status)
     this.syncTimer()
+  }
+
+  /**
+   * 等控制面真正就绪（`ready` / `listening`）。
+   *
+   * **中继模式下必须等**：`share_signal_start` 只是发起连接就立刻返回 `joining`，
+   * 握手结果要等 WebSocket 收到 `welcome` 之后才落到状态里。不等的话
+   * `host.start()` 的 `ready()` 判定必然失败，表现为「点开始共享 → 控制面尚未就绪」。
+   * 本机信令是同步 bind 端口，返回即 `listening`，所以这条等待对它没有副作用。
+   *
+   * 失败（`error`）或超时都会抛出带 `scope/reason|消息` 的错误，由调用方分类。
+   */
+  async waitForReady(timeoutMs = 8_000): Promise<LinkStatus> {
+    if (!isTauri) return this.status
+    const deadline = Date.now() + timeoutMs
+    for (;;) {
+      const phase = this.status.phase
+      if (phase === 'ready' || phase === 'listening') return this.status
+      if (phase === 'error') {
+        throw new Error(this.status.error || 'relay/offline|信令服务拒绝了这次连接')
+      }
+      if (Date.now() >= deadline) {
+        throw new Error('relay/offline|连接信令服务超时，请检查网络或中继地址')
+      }
+      await new Promise((resolve) => window.setTimeout(resolve, 120))
+      // 事件推送在 WebView 里不可靠，这里主动查一次，别只等 `ts://share-signal-state`。
+      await this.refresh()
+    }
   }
 
   async send(to: string, payload: string): Promise<void> {
@@ -236,7 +269,15 @@ export class ShareLink {
     const status: LinkStatus = {
       ...EMPTY_LINK,
       ...raw,
-      provider: raw.provider === 'relay' ? 'relay' : 'local',
+      // Rust 的 DTO 没有 `provider` 字段，只有 `localServer`（本机是不是服务端）。
+      // 之前这里读 `raw.provider`，永远是 undefined → 恒判成 `local`，
+      // 中继房间在界面上会被显示成「本机信令」。
+      // 房主自己监听端口一定是本机；否则按地址判：内网地址是「房主自带服务端」，
+      // 公网地址是中继（观众连房主的内网地址时也归到本机那一类）。
+      provider:
+        raw.localServer === true || (raw.url ? isPrivateSignalUrl(raw.url) : false)
+          ? 'local'
+          : 'relay',
       phase,
       peers: Array.isArray(raw.peers)
         ? raw.peers.map((peer) => ({

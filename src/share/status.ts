@@ -20,7 +20,7 @@ export interface ShareStatus {
 }
 
 export function providerLabel(provider: ShareProvider): string {
-  return provider === 'relay' ? '自建中继' : '本机信令（自带服务端）'
+  return provider === 'relay' ? '公网中继' : '本机信令（仅局域网）'
 }
 
 /** 房间灯：只反映「能不能收发信令」，不代表媒体已连通。 */
@@ -29,7 +29,7 @@ export function linkStatus(link: LinkStatus, provider: ShareProvider): ShareStat
     case 'listening':
       return { tone: 'busy', label: '等待好友加入', pulse: true }
     case 'joining':
-      return { tone: 'busy', label: '正在连接房主', pulse: true }
+      return { tone: 'busy', label: '正在连接中继', pulse: true }
     case 'ready':
       return { tone: 'live', label: provider === 'relay' ? '中继房间已就绪' : '房间已就绪' }
     case 'error':
