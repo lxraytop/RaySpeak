@@ -54,7 +54,7 @@ export default function ShareDiagnostics({
         <span>观众</span>
         <b>{host.viewers.length}</b>
         <span>采集方式</span>
-        <b>DXGI 桌面复制 + NVENC 硬编（Rust 媒体栈）</b>
+        <b>WebView2 原生采集（getDisplayMedia）+ WebRTC 编码</b>
         <span>采集源</span>
         <b>
           {host.stats

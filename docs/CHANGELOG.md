@@ -2,6 +2,47 @@
 
 记录 RaySpeak 的功能演进与协议层修正。`0.3.0` 之前的批次按分支归档；当前版本 `0.5.1`。
 
+## 未发布 · 画面采集改回 WebView2 原生 `getDisplayMedia`
+
+### 背景
+
+`DXGI Desktop Duplication + NVENC + webrtc-rs`（0.5.1 里的媒体栈）在**开着带反作弊的
+游戏**时不可用：`DuplicateOutput` 之后第二次 `AcquireNextFrame` 会在 `nvwgf2umx.dll`
+里 `0xc0000005` 直接崩掉整个进程（现象是「一共享就卡死闪退」，界面先报
+`DXGI 初始化失败`）。事件日志里三次崩溃的出错偏移完全相同。
+
+分阶段隔离得到的结论：
+
+| 被测链路 | 结果 |
+| --- | --- |
+| 纯 DXGI：取帧 + 零拷贝中转 + 释放，20 次 | 正常，几百微秒/帧 |
+| 纯 NVENC：不碰 DXGI，自建纹理编码 10 次 | 正常，4–9ms/帧 |
+| DXGI 取帧 + 中转后再交给 NVENC | **挂死**（首次或第二次 encode） |
+
+也就是说这不是参数或画质档位的问题，是这条组合在该环境下不可用。
+
+### 改动
+
+- **画面采集与编码回到前端**：`getDisplayMedia`（Chromium 内核，底层 WGC）直接给出
+  `MediaStreamTrack`，编码与发送交给 WebRTC。新增 `src/share/capture.ts`。
+- **`src/share/host.ts` 重写**：共享者为每个观众建 `RTCPeerConnection`，
+  自己 `createOffer` / `answer` / `addIceCandidate`，码率与帧率走 `setParameters` 热更新。
+  「换画面」= 重新过一次选择器 + `replaceTrack`，协商与观众连接都不动。
+- **删除 Rust 媒体层**：`src-tauri/src/share/media/`（`mod.rs` + `peer.rs`，1885 行）、
+  `raycapture` / `webrtc` / `rtc` 三个依赖、13 个 `share_media_*` 命令与对应 DTO。
+  `rayspeak.exe` 从 61.6 MB 降到 56.2 MB。
+- **界面**：不再有「显示器 / 指定窗口」下拉——来源由系统选择器决定，多一个下拉只会和
+  选择器打架。共享中多一个「换画面」按钮。设置面板文案同步改写。
+- **保留**：信令（中继 / 本机 WS）、房间、邀请码、观众准入、暂停、状态栏、诊断，
+  以及 WASAPI 系统声音（`share/audio.rs` 的 planar f32 输出正好是前端 `AudioData`
+  要的格式，一行没改）。
+
+### 验证
+
+- 原生方案的历史实测（同一台机器、同一套 WebView2）：1920×1200、单帧编码 **6.43ms**、
+  **0 次降分辨率**、观众端 **50–51fps / 0 丢包 / 0 掉帧**。
+- `npx tsc --noEmit`、`npm run build`、`cargo check` 全部干净（0 warning）。
+
 ## 未发布 · 默认信令改为公网中继（跨网络开箱可用）
 
 ### 修复

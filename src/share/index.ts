@@ -10,16 +10,15 @@
 // 会话列表必须可重播（`probe` → `announce`），否则后进房间的人看不到已有共享；
 // 房间断开（房主关掉、服务端挂掉）必须同时收尾共享与观看。
 
-import { isTauri, listenEvent, protocol } from '../protocol'
+import { isTauri, protocol } from '../protocol'
 import { shareConfig } from './config'
 import { classifyShareFailure } from './failure'
-import { HostShare, type ShareSourceSelection } from './host'
+import { HostShare } from './host'
 import { EMPTY_LINK, ShareLink, roomFor, type IncomingLink } from './signaling'
 import { normalizeQuality } from './quality'
 import { decodeSignal, encodeSignal, type SignalMessage } from './signals'
 import type {
   HostState,
-  ShareCaptureSource,
   ShareFailure,
   ShareProvider,
   ShareQuality,
@@ -180,15 +179,9 @@ class ShareClient {
     } catch {
       /* 事件通道不可用时仍可手动刷新 */
     }
-    // 采集来源结束（共享的窗口被关掉）：Rust 侧已经收尾，这里把会话状态同步成「已结束」。
-    try {
-      const unlisten = await listenEvent('ts://share-capture-ended', () => {
-        void this.host.handleCaptureEnded()
-      })
-      this.disposers.push(unlisten)
-    } catch {
-      /* 没有事件通道时窗口关闭只会表现为画面停住 */
-    }
+    // 「画面结束」不再走 Rust 事件：采集轨道由浏览器给，`capture.ts` 直接监听
+    // `track.onended`（用户点浮条「停止共享」或窗口被关闭），见 host.ts 的
+    // `onCaptureEnded`。Rust 侧已经没有采集会话，也就不会再发这个事件。
   }
 
   destroy() {
@@ -293,54 +286,18 @@ class ShareClient {
     if (logs.length) this.set({ logs: logs.slice(-120) })
   }
 
-  // ---------- 来源 ----------
-
-  /**
-   * 采集来源：显示器（DXGI 输出）与窗口（WGC），都由 Rust 侧枚举。
-   * 窗口列表只在需要时现取——它要遍历全部顶层窗口，比枚举输出贵。
-   */
-  async refreshSources(): Promise<ShareCaptureSource[]> {
-    await this.init()
-    if (!isTauri) {
-      this.set({ sources: [], windows: [] })
-      return []
-    }
-    const outputs = await protocol.shareMediaOutputs().catch(() => [])
-    const sources: ShareCaptureSource[] = outputs
-      .filter((item) => item.attachedToDesktop)
-      .map((item, order) => ({
-        id: `output:${item.index}`,
-        name: item.name || `显示器 ${order + 1}`,
-        kind: 'monitor' as const,
-        width: item.width,
-        height: item.height,
-        primary: order === 0,
-      }))
-    this.set({ sources })
-    return sources
-  }
-
-  /** 枚举可共享的窗口（只在用户切到「窗口」时调用）。 */
-  async refreshWindows(): Promise<ShareCaptureSource[]> {
-    if (!isTauri) return []
-    const windows = await protocol.shareMediaWindows().catch(() => [])
-    const list: ShareCaptureSource[] = windows.map((item) => ({
-      id: `window:${item.hwnd}`,
-      name: item.processName ? `${item.title}（${item.processName}）` : item.title,
-      kind: 'window' as const,
-      width: item.width,
-      height: item.height,
-      primary: false,
-    }))
-    this.set({ windows: list })
-    return list
-  }
-
   // ---------- 共享者 ----------
 
+  /**
+   * 开始共享。
+   *
+   * 画面来源不在这里指定：`getDisplayMedia` 会在点击手势里弹出系统选择器，
+   * 由用户当场挑整屏或某个窗口（见 `capture.ts`）。所以界面上的「来源」不再是
+   * 枚举下拉，而是选择器本身 —— 也就不需要 Rust 侧枚举显示器/窗口。
+   */
   async startShare(
     quality: ShareQuality,
-    options: StartShareOptions & { pin?: string } & ShareSourceSelection = {},
+    options: StartShareOptions & { pin?: string } = {},
   ): Promise<ShareFailure | null> {
     if (this.state.host.phase === 'live' || this.state.host.phase === 'starting') return null
     const pin = (options.pin ?? '').trim()
@@ -353,9 +310,9 @@ class ShareClient {
     return this.host.start(next, options)
   }
 
-  /** 共享中换来源：显示器（`output`）或窗口（`window`）。 */
-  async switchSource(selection: ShareSourceSelection = {}) {
-    return this.host.switchSource(selection)
+  /** 共享中换画面：重新过一次系统选择器，新轨道 replaceTrack 进现有连接。 */
+  async switchSource() {
+    return this.host.switchSource()
   }
 
   /** Rust 侧通知「采集来源已经结束」（窗口被关掉了）：共享自动收尾。 */
@@ -457,7 +414,6 @@ class ShareClient {
     if (status.phase === 'ready' && previous.phase !== 'ready') {
       // 刚进房间：立刻问一次，不用等共享者的重播定时器。
       window.setTimeout(() => this.requestShares(true), 300)
-      window.setTimeout(() => void this.refreshSources().catch(() => {}), 500)
     }
     if (status.phase === 'off' || status.phase === 'error') {
       this.set({ peers: [], remote: [] })

@@ -18,7 +18,7 @@ RaySpeak 是一个 Windows 桌面 TeamSpeak 3 第三方客户端：
 头像与联系人目录本地持久化、**可切换的音频配置档**、**火山 veRTC 内部采集 + 本地
 RNNoise 降噪（麦克风只由 Rust 独占，降噪/门控/编码/发包统一在 Rust）**、
 麦克风诊断（`--mic-diag` / `--mic-scan` / `--audio-status` / `--ans-probe`）、
-**屏幕共享独立页面（TeamSpeak 服务端信令 / 可选自建中继 + 原生 WGC 采集 + WebRTC P2P）**、
+**屏幕共享独立页面（自建中继或本机 WS 信令 + WebView2 原生采集 `getDisplayMedia` + WebRTC P2P）**、
 **应用音频共享（WASAPI 进程回环混入语音上行，单流发送）**。
 
 「共享」与「文件」的房间入口当前**暂时隐藏**（命令、弹窗与设置项都还在），
@@ -99,7 +99,7 @@ src/
   utils/tsText.tsx     TS 格式文本解析（[b]/[color]/[cspacer] 等）
   share/               屏幕共享会话（单例 share）
     index.ts           房间/成员/信令转发/共享列表
-    host.ts            共享者状态机：phase、帧泵、暂停、切换来源、观众连接
+    host.ts            共享者状态机：phase、原生采集、暂停、换画面、观众连接
     viewer.ts          观看者状态机：joining/needs-play/playing/paused/ended/error
     failure.ts         失败分类：scope/reason|消息 → code + 排障清单
     quality.ts         画质预设、码率估算、网络评估
@@ -113,7 +113,7 @@ src-tauri/
   src/audio/           采集服务：capture（volc/webview）、process、gate、encode、stats
   src/audio_volc.rs    veRTC DLL 定位与 libloading/shim 声明
   src/micdiag.rs       --mic-diag / --mic-scan（走 veRTC 采集）
-  src/share/           屏幕共享：控制面（服务端信令分片）、房间成员、WGC/WASAPI 采集
+  src/share/           屏幕共享：控制面（WS 信令）、房间成员、WASAPI 系统声音
   shim/volc_audio.cc   veRTC 内部采集的 C++ 薄封装（不带 SDK 时不编译）
   volc-sdk/            编译期头文件/导入库（npm run volc:fetch 生成，不入库）
   vendor/tsclient-rs/  带最小补丁的 tsclient-rs 0.2.7（见下）
@@ -259,14 +259,21 @@ TeamSpeak 服务器
 24. **会话状态只有一个所有者**：Rust 只维护「控制面成员 + 采集会话」，谁在共享、
     谁在看、暂停与否全在前端 `host.ts` / `viewer.ts`。不要在 Rust 里再存一份共享
     状态，否则断线重连时两份状态一定对不上（旧的 EasyTier mesh 就是这么坏的）。
-25. **屏幕采集走原生 WGC（`windows-capture`）**，不弹 WebView2 选屏器。
-    单元测试构建使用 `capture_stub.rs`，因为测试二进制没有应用清单，
-    链接 `TaskDialogIndirect`（comctl32 v6）会在加载阶段以 0xC0000139 退出。
-    改采集模块时要同步维护 stub 的公开接口。
-26. **控制面/采集的启动要串行且带代次**（`share/mod.rs`）：`share_capture_start`
-    持一把异步锁，并在每个 await 后比较 `capture_generation`；前端 Host 的帧泵与
-    观看都带自己的 generation。少了这套守卫，「启动中点停止」会留下第二个 WGC
-    采集线程或第二个 PeerConnection。
+25. **画面采集走 WebView2 原生 `getDisplayMedia`**（`src/share/capture.ts`），
+    不自己写 WGC/DXGI。Chromium 内核底层就是 WGC，拿到的是真正的
+    `MediaStreamTrack`，编码与发送交给 WebRTC 自己。
+    - 约束只能写 `ideal`：屏幕源尺寸由用户显示器决定，写 `exact` 会 OverconstrainedError；
+      分辨率/帧率一律留给发送端 `scaleResolutionDownBy` / `maxFramerate`，
+      所以共享中改画质不需要重新采集，也就不会弹第二次选择器。
+    - `getDisplayMedia` **必须在点击手势里调用**：`host.start()` 里它是第一个 await，
+      且在任何其它异步工作之前，否则浏览器判定没有用户手势直接拒绝。
+    - 用户在浮条上点「停止共享」会让轨道 `ended`，必须收尾整个会话
+      （`capture.ts` 的 `onCaptureEnded` → `host.stop('capture-ended')`），
+      否则界面停在「正在共享」而观众看黑屏。
+26. **启动要带代次守卫**：采集与编码都在前端，所以守卫在 `host.ts` 的 `generation`
+    与 `viewer.ts` 的 `generation`——每次 start/stop 递增，**每个 await 之后都要重新
+    确认自己仍是当前会话**。少了它，「启动中点了停止」会留下第二个 PeerConnection
+    或第二条采集轨道。Rust 侧只有信令服务需要同类守卫。
 27. **观众准入在本机判定**：容量（`maxViewers`，默认 20）、房间 PIN、是否仍在共享，
     都在 `host.ts` 的 `handleHello` 里检查，拒绝要回 `deny` + 稳定代码
     （`session/full` / `session/pin` / `session/gone`），前端据此显示排障清单。
@@ -281,25 +288,28 @@ TeamSpeak 服务器
     `parse::<u64>()`。共享页曾按 `c12` 解析，导致真实频道永远显示「不是真实语音
     频道」、按钮禁用。解析时要兼容两种写法但**去掉 `c` 前缀**，且空串必须
     判为无效（`Number('') === 0` 会误进频道 0 的房间）。
-30. **采集帧交付是 latest-wins，别再改回逐帧请求/应答**：`capture.rs` 用
-    「最新帧 + 版本号 + `Notify`」覆盖式交付，`share_capture_frame` 有新帧立即返回、
-    1 秒无新帧返回空；前端优先用 `MediaStreamTrackGenerator` 喂 `VideoFrame`。
-    改回 oneshot/`sync_channel(1)` 的同步模型会把「等 WGC 产帧 → IPC → 编码」
-    串起来，实测帧率明显下降。轨道必须保持 `contentHint='motion'`，
-    发送端 `degradationPreference='maintain-framerate'`。
+30. **不要把画面采集搬回 Rust**（2026-12-12 移除，别加回来）。两条原生路线都被
+    本机环境打死，有实测证据：
+    - `DXGI Desktop Duplication + NVENC + webrtc-rs`：开着带反作弊的游戏（如三角洲
+      行动 / ACE）时，`DuplicateOutput` 之后第二次 `AcquireNextFrame` 直接在
+      `nvwgf2umx.dll` 里 `0xc0000005` **崩掉整个进程**（事件日志三次崩溃偏移完全
+      相同）。用分阶段探针隔离过：纯 DXGI「取帧 + 零拷贝 + 释放」20 次全部正常
+      （几百微秒/帧），**一加 NVENC 编码就挂死**；纯 NVENC（不碰 DXGI）又完全正常。
+      也就是说这条组合在这类环境下不可用，不是参数问题。
+    - `WGC → CPU 读回 → JPEG → Tauri IPC → JS 解码 → 再编码`：两次有损压缩 +
+      两次跨进程搬运，30fps 就是天花板。
+    - 现在的原生方案实测：1920×1200、单帧编码 **6.43ms**、**0 次降分辨率**、
+      观众端 **50–51fps / 0 丢包 0 掉帧**。
+    - `crates/raycapture` 仍留在仓库当独立实验 crate，但**不是** `src-tauri` 的依赖，
+      不参与打包；`src-tauri/Cargo.toml` 里已经没有 `raycapture` / `webrtc` / `rtc`。
 
-31. **屏幕帧必须先压缩再过 IPC**：Tauri 走 WebView2 自定义协议，实测吞吐只有
-    约 **106MB/s**（1MB ≈ 9µs，每趟另有约 2.6ms 固定开销；按 3MB 拆块后
-    线性不变，别指望分块绕过）。1728×1080 的 RGBA 一帧 7.3MB ≈ 70ms，
-    采集会被压到 9fps。所以原生侧缩放后输出 **JPEG q80/4:2:0**（约 200KB），
-    帧头是 8 字节（宽、高，小端）+ JPEG，前端用 `createImageBitmap` 解码成
-    `VideoFrame`。新增任何把大块像素/文件交给前端的路径，先按
-    「字节数 ÷ 100MB/s」估算，必要时先压缩。
-    编码必须在独立线程里做（`capture.rs` 的 `spawn_encoder`）：读回+缩放约 14ms、
-    JPEG 约 20ms，串在 WGC 回调里就超过 33ms 帧间隔，会掉到 24fps；
-    采集线程用 `try_send` 投递，编码跟不上就丢这一帧，latest-wins 不变。
-    实测 1080p 端到端约 27fps（改之前是 9fps）。
-    诊断面板的「采集 / 读回+缩放 / JPEG 编码 / 交付 / 编码」各行就是按这个思路分诊的。
+31. **别再引入「帧过 IPC」的路径**（历史结论，仍然有效）：Tauri 走 WebView2 自定义
+    协议，实测吞吐只有约 **106MB/s**（1MB ≈ 9µs，每趟另有约 2.6ms 固定开销；
+    按 3MB 拆块后线性不变，别指望分块绕过）。1728×1080 的 RGBA 一帧 7.3MB ≈ 70ms，
+    采集会被压到 9fps；即便压成 JPEG q80 也只有 ~27fps 端到端。
+    新增任何把大块像素/文件交给前端的路径，先按「字节数 ÷ 100MB/s」估算，必要时先压缩。
+    但**画面本身现在不走这条路**：`getDisplayMedia` 直接给 `MediaStreamTrack`，
+    一帧都不跨进程。轨道必须保持 `contentHint='motion'`。
 
 32. **系统声音必须排除自身进程树**：可选系统音频走 WASAPI 进程回环
     （`share/audio.rs`，Windows 10 2004+），

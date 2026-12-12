@@ -1,13 +1,6 @@
-import { Copy, Link2, Loader2, MonitorUp, Square, Users, X } from 'lucide-react'
+import { Copy, Link2, Loader2, MonitorUp, RefreshCw, Square, Users, X } from 'lucide-react'
 import { hostStatus, linkStatus, pathLabel, providerLabel } from '../../share/status'
-import type {
-  HostState,
-  LinkStatus,
-  ShareCaptureSource,
-  ShareProvider,
-  ShareQuality,
-  SourceKind,
-} from '../../share/types'
+import type { HostState, LinkStatus, ShareProvider, ShareQuality } from '../../share/types'
 import type { ShareConfig } from '../../share/config'
 import { ShareSettings } from './ShareSettings'
 import { StatusPill } from './StatusPill'
@@ -15,46 +8,34 @@ import { StatusPill } from './StatusPill'
 /**
  * 「我要共享」侧栏。
  *
- * 只放共享者真正会用的东西：来源（屏幕/窗口）、画质、开始/停止、邀请码、观众、房间。
+ * 只放共享者真正会用的东西：画质、开始/停止/换画面、邀请码、观众、房间。
  * 信令方式、中继、STUN/TURN、PIN、诊断都在「高级设置」里——它们是「配一次就不动」
  * 的东西，摆在主流程里只会让人不知道该先点哪个。
+ *
+ * **画面来源不在这里选**：点「开始共享」时 `getDisplayMedia` 会弹出系统选择器，
+ * 由用户当场挑整屏或某个窗口；想换就点「换画面」再选一次。
  */
 export function HostPanel({
   host,
   link,
   provider,
   config,
-  sources,
-  windows,
-  kind,
-  output,
-  windowId,
-  windowsLoading,
   busy,
   inviteCode,
   lanOnly,
   canStart,
   disabledHint,
   onStart,
+  onSwitchPicture,
   onStop,
   onCopyInvite,
   onChangeQuality,
-  onChangeKind,
-  onChangeOutput,
-  onChangeWindow,
-  onRefreshWindows,
   onLeaveRoom,
 }: {
   host: HostState
   link: LinkStatus
   provider: ShareProvider
   config: ShareConfig
-  sources: ShareCaptureSource[]
-  windows: ShareCaptureSource[]
-  kind: SourceKind
-  output?: number
-  windowId?: string
-  windowsLoading?: boolean
   busy: string
   /** 当前邀请码；空串表示还没有可发的码 */
   inviteCode: string
@@ -62,13 +43,10 @@ export function HostPanel({
   canStart: boolean
   disabledHint?: string
   onStart: () => void
+  onSwitchPicture: () => void
   onStop: () => void
   onCopyInvite: () => void
   onChangeQuality: (quality: ShareQuality) => void
-  onChangeKind: (kind: SourceKind) => void
-  onChangeOutput: (index: number) => void
-  onChangeWindow: (hwnd: string) => void
-  onRefreshWindows: () => void
   onLeaveRoom: () => void
 }) {
   const live = host.phase === 'live'
@@ -86,25 +64,31 @@ export function HostPanel({
 
         <ShareSettings
           quality={config.quality}
-          sources={sources}
-          windows={windows}
-          kind={kind}
-          output={output != null ? `output:${output}` : sources[0]?.id}
-          windowId={windowId}
-          windowsLoading={windowsLoading}
           disabled={starting}
           onChange={onChangeQuality}
-          onChangeKind={onChangeKind}
-          onChangeOutput={onChangeOutput}
-          onChangeWindow={onChangeWindow}
-          onRefreshWindows={onRefreshWindows}
         />
 
         {live || starting ? (
-          <button className="primary-btn danger" disabled={starting} onClick={onStop}>
-            {starting ? <Loader2 size={14} className="spin" /> : <Square size={14} />}
-            {starting ? '正在开始…' : '停止共享'}
-          </button>
+          <>
+            <div className="share-card-actions">
+              <button
+                className="ghost-btn"
+                disabled={starting || busy === 'source'}
+                onClick={onSwitchPicture}
+              >
+                {busy === 'source' ? (
+                  <Loader2 size={13} className="spin" />
+                ) : (
+                  <RefreshCw size={13} />
+                )}
+                换画面
+              </button>
+            </div>
+            <button className="primary-btn danger" disabled={starting} onClick={onStop}>
+              {starting ? <Loader2 size={14} className="spin" /> : <Square size={14} />}
+              {starting ? '正在开始…' : '停止共享'}
+            </button>
+          </>
         ) : (
           <button className="primary-btn" disabled={!canStart || busy === 'start'} onClick={onStart}>
             {busy === 'start' ? <Loader2 size={14} className="spin" /> : <MonitorUp size={14} />}

@@ -57,6 +57,10 @@ pub enum AudioTarget {
     /// 整个屏幕：除 RaySpeak 自身进程树以外的所有桌面声音。
     ExcludeSelf,
     /// 单个窗口：只抓该窗口所属进程（及其子进程）的声音。
+    ///
+    /// 当前界面只提供「共享系统声音」一种，所以这个变体暂时没有调用方；
+    /// 保留它是为了将来按窗口共享声音时直接接上，不必重写进程回环那一段。
+    #[allow(dead_code)]
     Process(u32),
 }
 
@@ -151,20 +155,6 @@ impl AudioSession {
             out.extend_from_slice(&value.to_le_bytes());
         }
         out
-    }
-
-    /// 取出最多 `max_frames` 帧，保持**交织**（L R L R …）的 f32 样本。
-    ///
-    /// Opus 编码器要的正是这个布局，Rust 侧媒体栈直接用它，不需要再转 planar。
-    pub fn read_interleaved(&self, max_frames: usize) -> Vec<f32> {
-        let channels = self.info.channels as usize;
-        let mut ring = self.samples.lock().unwrap();
-        let available = (ring.len() / channels).min(max_frames);
-        let take = available * channels;
-        if take == 0 {
-            return Vec::new();
-        }
-        ring.drain(..take).collect()
     }
 
     pub async fn stop(&self) {

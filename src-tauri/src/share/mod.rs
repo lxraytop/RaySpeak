@@ -1,21 +1,20 @@
 //! 屏幕共享的日志容器与系统声音采集（Rust 侧）。
 //!
 //! 控制面在 [`signal`]：房主自带 WebSocket 信令服务端，观众直连它或自建中继，
-//! SDP/ICE 走 WebSocket。这里有三件事：
-//! - **媒体面**：[`media`] —— DXGI 采集 + NVENC 硬编 + webrtc-rs 发送；
-//! - **系统声音**：WASAPI 进程回环，[`audio`] 提供样本，媒体面用它编码 Opus；
+//! SDP/ICE 走 WebSocket。这里有两件事：
+//! - **系统声音**：WASAPI 进程回环，[`audio`] 提供 PCM 样本，前端转成音频轨；
 //! - **日志**：脱敏后的共享诊断日志，供界面「连接诊断」面板显示。
 //!
-//! 早先那套「WGC → CPU 读回 → JPEG → Tauri IPC → JS 解码 → 再编码」有两次有损压缩
-//! 加两次跨进程搬运，实测 30fps 就是天花板；现在整条链路不产生任何中间图像格式，
-//! 1920×1200@60 实测 0 丢包。
+//! **画面采集与编码都在前端**：WebView2 原生 `getDisplayMedia`（Chromium 内核，
+//! 底层是 WGC）直接给出 `MediaStreamTrack`，编码交给 WebRTC 自己。Rust 不碰
+//! 画面，也就没有 JPEG/IPC 中转，更没有 DXGI Duplication 与 NVENC ——
+//! 后者在开着带反作弊的游戏时会在显卡驱动里崩掉整个进程。
 //!
 //! 角色状态机（谁在共享、谁在看、协商到哪一步）都在前端 `host.ts` / `viewer.ts`，
 //! Rust 不保存第二份，避免断线重连时两份状态对不上。
 
 pub mod audio;
 pub mod error;
-pub mod media;
 pub mod signal;
 
 use std::sync::{Arc, Mutex};
@@ -122,8 +121,6 @@ pub fn setup(app: &tauri::App) {
     app.manage(share);
     // 信令服务是独立状态：房主模式进入共享页时就能监听端口。
     signal::setup(app);
-    // 媒体主机：DXGI 采集 + NVENC 硬编 + webrtc-rs 发送。
-    media::setup(app);
 }
 
 #[cfg(test)]
