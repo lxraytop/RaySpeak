@@ -110,6 +110,7 @@ src/
 
 src-tauri/
   src/lib.rs           Tauri 命令、Bridge、事件、快照循环、头像/图标/文件传输
+  src/paths.rs         数据目录：`<安装目录>\data`（身份/install.json/WebView2），旧位置自动迁移
   src/audio/           采集服务：capture（volc/webview）、process、gate、encode、stats
   src/audio_volc.rs    veRTC DLL 定位与 libloading/shim 声明
   src/micdiag.rs       --mic-diag / --mic-scan（走 veRTC 采集）
@@ -117,7 +118,7 @@ src-tauri/
   shim/volc_audio.cc   veRTC 内部采集的 C++ 薄封装（不带 SDK 时不编译）
   volc-sdk/            编译期头文件/导入库（npm run volc:fetch 生成，不入库）
   vendor/tsclient-rs/  带最小补丁的 tsclient-rs 0.2.7（见下）
-  tauri.conf.json      窗口、深链 scheme、打包配置
+  tauri.conf.json      深链 scheme、打包配置（**窗口已改由 Rust 建，不再有 `app.windows`**）
   Cargo.toml           `[patch.crates-io]` 指向 vendor 副本
 
 docs/                  ARCHITECTURE / PROTOCOL / DEVELOPMENT / ROADMAP / SCREEN_SHARE
@@ -406,6 +407,18 @@ TeamSpeak 服务器
     现在 `resolveSendFps(quality, measuredFps)` 按主循环统计的交付帧率自适应
     （留 10% 余量），`host.adaptSendFps()` 在帧率变化超过 5fps 时重新下发，
     最多调 4 次防止抖动。**换硬件编码前不要把这个上限改回固定值。**
+
+38. **数据一律落安装目录，C 盘零写入**（2026-12-17 起，`src-tauri/src/paths.rs`）：
+    身份、`install.json`、WebView2 数据（localStorage 里的设置）全在 `<安装目录>\data\`；
+    安装目录不可写时才退回 `%APPDATA%\gg.rayspeak.app`。首次以新布局启动会把旧位置的
+    数据搬过来并清掉旧目录（`migrate_legacy`，有单元测试）。
+    - **窗口必须由代码建**（`lib.rs` 的 `setup` 里 `WebviewWindowBuilder::data_directory`）：
+      `tauri.conf.json` 的 `dataDirectory` 只能是「相对 localDataDir」的路径，挪不回安装目录。
+      **不要再把 `app.windows` 写回 `tauri.conf.json`**，否则会和代码建的 `main` 冲突且落回 C 盘。
+    - **测试隔离靠复制 exe**：数据跟着 exe 走，`$env:APPDATA` 已经不管身份了；把
+      `rayspeak.exe` 复制到空目录运行就是独立 profile（见 `docs/DEVELOPMENT.md`）。
+    - 新增任何持久化文件走 `paths::data_root()` / `paths::webview_dir()`，别再直接用
+      `app_config_dir()` / `app_local_data_dir()`。
 
 ## 当前状态与已知缺口
 

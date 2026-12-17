@@ -1,4 +1,4 @@
-//! 安装器写入的 `install.json`（位于用户配置目录）。
+//! 安装器写入的 `install.json`（位于数据目录：`<安装目录>\data`，旧版在用户配置目录）。
 //!
 //! 只提供「默认值」：App 首次启动时把它们合并进设置，用户之后手动改过的值不会被覆盖。
 //! 服务器地址是唯一会影响连接逻辑的字段——允许私有部署把客户端指向自己的服务器。
@@ -6,13 +6,12 @@
 use std::path::PathBuf;
 
 use serde_json::Value;
-use tauri::{AppHandle, Manager};
+use tauri::AppHandle;
+
+use crate::paths;
 
 pub fn config_path(app: &AppHandle) -> Option<PathBuf> {
-    app.path()
-        .app_config_dir()
-        .ok()
-        .map(|dir| dir.join("install.json"))
+    Some(paths::data_root(app).join("install.json"))
 }
 
 pub fn read(app: &AppHandle) -> Option<Value> {

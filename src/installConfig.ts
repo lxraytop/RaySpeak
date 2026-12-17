@@ -1,4 +1,4 @@
-// 安装器写入的默认配置（Rust 侧 get_install_config → %APPDATA%\gg.rayspeak.app\install.json）。
+// 安装器写入的默认配置（Rust 侧 get_install_config → <安装目录>\data\install.json）。
 //
 // 只在「配置指纹变了」时套用一次：首次安装、或用户用安装器重新配置过。
 // 套用后用户仍然可以在设置页随时改，改完不会被下一次启动覆盖。

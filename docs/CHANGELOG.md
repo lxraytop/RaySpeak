@@ -2,6 +2,36 @@
 
 记录 RaySpeak 的功能演进与协议层修正。`0.3.0` 之前的批次按分支归档；当前版本 `0.5.1`。
 
+## 未发布 · 所有数据搬到安装目录，C 盘零占用
+
+背景：清理工具会顺手清 `%APPDATA%` / `%LOCALAPPDATA%` 与浏览器缓存，而程序的身份密钥
+（`identity.dat`）、安装配置、WebView2 的 localStorage（设置、共享配置、联系人/头像缓存）
+恰好都在那里，还占着 C 盘约 128 MB（主程序 WebView2 94.7 MB + 安装器 33.5 MB）。
+
+改动：
+
+- **数据目录 = `<安装目录>\data`**（`src-tauri/src/paths.rs`）：
+  - `data\identity.dat`、`data\install.json`、`data\webview\`（WebView2 用户数据）
+  - 安装目录不可写（如 Program Files）时自动退回原来的 `%APPDATA%\gg.rayspeak.app`
+  - 首次以新布局启动自动迁移旧位置：身份与配置复制、WebView2 数据整目录复制，
+    成功后清掉旧目录（C 盘旧目录被删空）；搬不动就留在原处，绝不阻断启动
+- **窗口改由 Rust 在 `setup` 里创建**：`tauri.conf.json` 的 `app.windows` 已移除——
+  配置里的 `dataDirectory` 只能是相对 `localDataDir` 的路径，落不回安装目录；
+  只有 `WebviewWindowBuilder::data_directory(绝对路径)` 能做到。
+- **安装器**：`install.json` 写到 `<安装目录>\data\install.json`；卸载时「保留用户数据」
+  会保留 `data` 子目录；安装器自己的 WebView2 缓存改到 `%TEMP%ayspeak-setup-webview`，
+  启动时清残留、退出时删除，不再在 `%LOCALAPPDATA%\gg.rayspeak.installer` 留 30+ MB。
+- 设置页「数据目录」显示与「打开数据目录」按钮自动指向新路径。
+
+验证：
+
+- `paths::tests` 3 项单元测试通过（迁移 + 清理旧目录、不覆盖已存在的新数据、退回旧布局时不动）。
+- 实测：把新 exe 放进 `F:\RaySpeak` 启动一次 → `F:\RaySpeak\data\webview`（94.7 MB）、
+  `identity.dat`、`install.json` 生成；WebView2 进程命令行确认
+  `--user-data-dir="F:\RaySpeak\data\webview\EBWebView"`；
+  `%APPDATA%\gg.rayspeak.app` 与 `%LOCALAPPDATA%\gg.rayspeak.app` 已被清空删除。
+- `npx tsc --noEmit`、`npm run app:build`、安装器构建通过，安装包 payload 哈希与构建产物一致。
+
 ## 未发布 · 画面采集改回 WebView2 原生 `getDisplayMedia`
 
 ### 背景

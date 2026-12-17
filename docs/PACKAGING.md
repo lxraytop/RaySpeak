@@ -184,7 +184,8 @@ Rust release 首次构建需要编译 Tauri、libopus 与 volc shim，通常 5�
 ### 6.5 安装包装完打不开 / 黑屏
 
 - 确认系统有 WebView2 Runtime；
-- 查看应用数据目录（由 `tauri.conf.json` 的 `identifier` 决定）；
+- 查看应用数据目录 `<安装目录>\data`（身份、安装配置、WebView2 设置都在这里；
+  设置页「打开数据目录」可直接打开）；安装目录不可写时退回 `%APPDATA%\gg.rayspeak.app`；
 - 用 `npm run app:dev` 对比是否是打包资源缺失。
 
 ### 6.6 音频问题怎么取证
@@ -297,8 +298,10 @@ npm run installer:build    # 编译外壳 + 追加 payload，产出单文件安�
 - 默认装到 `%LOCALAPPDATA%\Programs\RaySpeak`，可改路径；桌面/开始菜单快捷方式、开机自启可选。
 - 写入 `HKCU\...\Uninstall\RaySpeak`（应用和功能里可卸载）与 `HKCU\...\Run`（自启）。
 - 安装目录里生成 `Uninstall RaySpeak.exe --uninstall`：移除快捷方式、注册表、安装目录，
-  可选保留用户数据（默认保留）。
-- 向导里的应用配置写进 `%APPDATA%\gg.rayspeak.app\install.json`。
+  可选保留用户数据（默认保留 `data` 子目录：身份、安装配置、WebView2 设置）。
+- 向导里的应用配置写进 `<安装目录>\data\install.json`（与主程序的数据目录一致，不碰 C 盘）。
+- 安装器自己的 WebView2 缓存放 `%TEMP%\rayspeak-setup-webview`，启动时清残留、退出时删除，
+  不会在 `%LOCALAPPDATA%` 留 30+ MB 的 `gg.rayspeak.installer` 目录。
 
 ### 9.3 App 侧如何生效
 

@@ -8,6 +8,7 @@ mod audio;
 mod audio_volc;
 mod install_config;
 mod micdiag;
+mod paths;
 mod share;
 
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
@@ -591,10 +592,8 @@ fn attach_handlers(client: &Client, app: &AppHandle, bridge: Arc<Bridge>) {    l
 }
 
 fn identity_path(app: &AppHandle) -> Result<PathBuf, String> {
-    let dir = app
-        .path()
-        .app_config_dir()
-        .map_err(|error| clean_error(error))?;
+    // 身份文件跟着安装目录走（`<安装目录>\data\identity.dat`），不再写 C 盘。
+    let dir = paths::data_root(app);
     std::fs::create_dir_all(&dir).map_err(|error| clean_error(error))?;
     Ok(dir.join("identity.dat"))
 }
@@ -1424,10 +1423,7 @@ fn get_install_config(app: AppHandle) -> Option<serde_json::Value> {
 
 #[tauri::command]
 fn get_app_info(app: AppHandle) -> Result<AppInfoDto, String> {
-    let data_dir = app
-        .path()
-        .app_config_dir()
-        .map_err(|error| clean_error(error))?;
+    let data_dir = paths::data_root(&app);
     Ok(AppInfoDto {
         version: app.package_info().version.to_string(),
         data_dir: data_dir.to_string_lossy().to_string(),
@@ -1436,10 +1432,7 @@ fn get_app_info(app: AppHandle) -> Result<AppInfoDto, String> {
 
 #[tauri::command]
 fn open_data_dir(app: AppHandle) -> Result<(), String> {
-    let dir = app
-        .path()
-        .app_config_dir()
-        .map_err(|error| clean_error(error))?;
+    let dir = paths::data_root(&app);
     std::fs::create_dir_all(&dir).map_err(|error| clean_error(error))?;
     #[cfg(target_os = "windows")]
     {
@@ -2035,6 +2028,29 @@ pub fn run() {
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_notification::init())
         .setup(|app| {
+            // 数据目录跟着安装目录走：先迁移旧位置（%APPDATA% / %LOCALAPPDATA%）的数据，
+            // 再建窗口 —— 窗口必须在 WebView2 启动前就拿到新的 `data\webview`。
+            let handle_for_paths = app.handle().clone();
+            paths::migrate_legacy(&handle_for_paths);
+            let webview_dir = paths::webview_dir(&handle_for_paths);
+            let _ = std::fs::create_dir_all(&webview_dir);
+            // 窗口从代码建而不是写在 tauri.conf.json：配置里的 dataDirectory 只能是
+            // 「相对 localDataDir」的路径，落不回安装目录；只有 builder 能吃绝对路径。
+            tauri::WebviewWindowBuilder::new(
+                app,
+                "main",
+                tauri::WebviewUrl::App("index.html".into()),
+            )
+            .title("RaySpeak")
+            .inner_size(1200.0, 780.0)
+            .min_inner_size(1080.0, 700.0)
+            .center()
+            .resizable(true)
+            .decorations(false)
+            .transparent(true)
+            .shadow(true)
+            .data_directory(webview_dir)
+            .build()?;
             #[cfg(desktop)]
             {
                 use tauri_plugin_deep_link::DeepLinkExt;

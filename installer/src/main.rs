@@ -125,6 +125,14 @@ fn window_close(app: AppHandle) {
     app.exit(0);
 }
 
+/// 安装器自己的 WebView2 数据目录。
+///
+/// 放临时目录而不是 `%LOCALAPPDATA%\gg.rayspeak.installer`：安装器只跑一次，
+/// 留在 C 盘用户目录会永久占 30+ MB。每次启动先清上次残留，退出时再删一次。
+fn webview_data_dir() -> std::path::PathBuf {
+    std::env::temp_dir().join("rayspeak-setup-webview")
+}
+
 fn main() {
     let uninstall = std::env::args().any(|arg| arg == "--uninstall")
         || std::env::current_exe()
@@ -133,11 +141,35 @@ fn main() {
             .map(|name| name.eq_ignore_ascii_case(install::UNINSTALL_EXE))
             .unwrap_or(false);
 
-    tauri::Builder::default()
+    let data_dir = webview_data_dir();
+    // 上次退出时没删干净的残留（WebView2 子进程释放文件有延迟）
+    let _ = std::fs::remove_dir_all(&data_dir);
+    let _ = std::fs::create_dir_all(&data_dir);
+
+    let app = tauri::Builder::default()
         // 必须排在最前面：第二个实例启动后直接退出，不再抢 WebView2 数据目录。
         .plugin(tauri_plugin_single_instance::init(|_app, _argv, _cwd| {}))
         .plugin(tauri_plugin_dialog::init())
         .manage(Mode { uninstall })
+        .setup(move |app| {
+            // 窗口从代码建：tauri.conf.json 里的 dataDirectory 只能是相对
+            // localDataDir 的路径（还是 C 盘），只有 builder 能指定绝对路径。
+            tauri::WebviewWindowBuilder::new(
+                app,
+                "main",
+                tauri::WebviewUrl::App("index.html".into()),
+            )
+            .title("RaySpeak 安装程序")
+            .inner_size(960.0, 620.0)
+            .resizable(false)
+            .center()
+            .decorations(false)
+            .transparent(true)
+            .shadow(false)
+            .data_directory(data_dir)
+            .build()?;
+            Ok(())
+        })
         .invoke_handler(tauri::generate_handler![
             bootstrap,
             check_dir,
@@ -149,6 +181,12 @@ fn main() {
             window_minimize,
             window_close
         ])
-        .run(tauri::generate_context!())
+        .build(tauri::generate_context!())
         .expect("安装程序启动失败");
+
+    app.run(|_app, event| {
+        if let tauri::RunEvent::Exit = event {
+            let _ = std::fs::remove_dir_all(webview_data_dir());
+        }
+    });
 }

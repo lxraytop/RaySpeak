@@ -135,14 +135,17 @@ Node 20 没有全局 `WebSocket`，临时脚本可 `npm install --no-save ws`，
 头像上传/删除会修改服务器上的真实资料。联调时使用一次性身份：
 
 ```powershell
-# 先关闭正常实例
-$env:APPDATA = 'F:\temp\rayspeak-test'
+# 先关闭正常实例；身份/配置/WebView2 数据都跟着 exe 走，
+# 把 exe 复制到独立目录跑一份就是天然隔离（改 APPDATA 已经不管用了）
+New-Item -ItemType Directory -Force F:\temp\rayspeak-test | Out-Null
+Copy-Item F:\RaySpeak\rayspeak.exe F:\temp\rayspeak-test\
 $env:WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS = '--remote-debugging-port=9222'
-.\rayspeak.exe
+F:\temp\rayspeak-test\rayspeak.exe
 ```
 
-新 `APPDATA` 会生成新身份；测试完成后关闭进程并删除临时目录。
-注意 WebView2 的 localStorage 仍位于统一的用户数据目录，昵称等设置可能沿用。
+该副本会在自己旁边生成 `data\`（新身份、独立设置）；测试完成后关闭进程并删除这个目录即可。
+注意用的是副本里的 exe 路径 —— 直接跑 `F:\RaySpeak\rayspeak.exe` 会和正式数据共用
+`F:\RaySpeak\data`。
 
 ### 测试消息
 

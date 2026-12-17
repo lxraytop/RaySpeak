@@ -495,7 +495,9 @@ fn write_install_config(
     dir: &Path,
     app_version: &str,
 ) -> Result<String, String> {
-    let config_dir = app_config_dir().ok_or("无法定位用户配置目录（%APPDATA%）")?;
+    // 跟着安装目录走：`<安装目录>\data\install.json`，与主程序的 `paths::data_root` 对齐。
+    // 不写 %APPDATA% 了 —— 那边会被清理工具误伤，而且还占 C 盘。
+    let config_dir = dir.join("data");
     std::fs::create_dir_all(&config_dir).map_err(|e| format!("无法创建配置目录：{e}"))?;
     let server = if options.server.trim().is_empty() {
         DEFAULT_SERVER.to_string()
@@ -516,7 +518,7 @@ fn write_install_config(
             "outputVolume": options.output_volume.clamp(0, 150),
         },
         "share": {
-            "provider": "local",
+            "provider": "relay",
             "signalPort": options.signal_port.clamp(1024, 65535),
             "quality": {
                 "resolution": options.share_resolution,
@@ -558,18 +560,20 @@ pub fn uninstall(app: &AppHandle, options: UninstallOptions) -> Result<(), Strin
 
     if !options.keep_data {
         emit(app, "config", 70.0, "", 0, 0, "正在清理用户数据…");
+        // 旧版本遗留位置（数据现在已经跟着安装目录走，这两处只清残留）
         if let Some(config) = app_config_dir() {
             let _ = std::fs::remove_dir_all(&config);
         }
         if let Some(local) = env_dir("LOCALAPPDATA") {
-            // WebView2 的缓存目录同样挂在 identifier 下
+            // WebView2 的旧缓存目录挂在 identifier 下
             let _ = std::fs::remove_dir_all(local.join(APP_IDENTIFIER));
         }
     }
 
     emit(app, "files", 85.0, "", 0, 0, "正在删除程序文件…");
     // 先同步删掉除卸载程序自身以外的所有内容：这些文件没有被占用，不依赖辅助进程。
-    purge_install_dir(&dir, UNINSTALL_EXE)?;
+    // 勾了「保留用户数据」时留下 `data`（身份、安装配置、WebView2 设置都在里面）。
+    purge_install_dir(&dir, UNINSTALL_EXE, options.keep_data)?;
 
     emit(app, "done", 100.0, "", 0, 0, "卸载完成");
     // 剩下的只有正在运行的卸载程序自己。交给一个延迟启动的 PowerShell，
@@ -603,11 +607,16 @@ pub fn uninstall(app: &AppHandle, options: UninstallOptions) -> Result<(), Strin
 }
 
 /// 删除安装目录里除 `keep`（正在运行的卸载程序）以外的所有内容。
-fn purge_install_dir(dir: &Path, keep: &str) -> Result<(), String> {
+/// `keep_data` 为 true 时跳过 `data` 子目录（用户身份、安装配置、WebView2 设置）。
+fn purge_install_dir(dir: &Path, keep: &str, keep_data: bool) -> Result<(), String> {
     let entries = std::fs::read_dir(dir).map_err(|e| format!("无法读取安装目录：{e}"))?;
     for entry in entries {
         let entry = entry.map_err(|e| e.to_string())?;
-        if entry.file_name().to_string_lossy().eq_ignore_ascii_case(keep) {
+        let name = entry.file_name().to_string_lossy().to_string();
+        if name.eq_ignore_ascii_case(keep) {
+            continue;
+        }
+        if keep_data && name.eq_ignore_ascii_case("data") {
             continue;
         }
         let path = entry.path();

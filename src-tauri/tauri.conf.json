@@ -10,21 +10,6 @@
     "frontendDist": "../dist"
   },
   "app": {
-    "windows": [
-      {
-        "label": "main",
-        "title": "RaySpeak",
-        "width": 1200,
-        "height": 780,
-        "minWidth": 1080,
-        "minHeight": 700,
-        "center": true,
-        "resizable": true,
-        "decorations": false,
-        "transparent": true,
-        "shadow": true
-      }
-    ],
     "security": {
       "csp": null
     }
