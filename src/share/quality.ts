@@ -1,6 +1,6 @@
 // 画质模型：档位、预设与码率估算。
 //
-// 预设对齐 Piik 的「轻量 / 高清 / 高帧率」三档；细调保留分辨率、帧率与码率上限。
+// 预设覆盖「原画 / 高清 / 均衡 / 轻量」四档；细调保留分辨率、帧率与码率上限。
 // 共享中修改只重下发编码参数（`RTCRtpSender.setParameters`），不必重新采集——
 // 原生采集按源尺寸全量抓帧，降分辨率与降帧率都在发送端完成。
 
@@ -20,7 +20,7 @@ export const DEFAULT_QUALITY: ShareQuality = {
 }
 
 export interface QualityPreset {
-  id: 'native' | 'light' | 'hd' | 'high-fps'
+  id: 'native' | 'light' | 'hd' | 'balanced' | 'high-fps'
   name: string
   hint: string
   quality: ShareQuality
@@ -38,6 +38,12 @@ export const QUALITY_PRESETS: QualityPreset[] = [
     name: '高清',
     hint: '1080p60 · 带宽一般时的稳妥选择',
     quality: { resolution: 1080, frameRate: 60, bitrateMbps: 0, systemAudio: false },
+  },
+  {
+    id: 'balanced',
+    name: '均衡',
+    hint: '1080p30 · 默认档，文字清楚，上行占用更温和',
+    quality: { resolution: 1080, frameRate: 30, bitrateMbps: 0, systemAudio: false },
   },
   {
     id: 'light',

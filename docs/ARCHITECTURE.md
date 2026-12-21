@@ -264,8 +264,10 @@ joinRoom（会消耗 RTC 时长），降噪改由本地 RNNoise 完成。保留�
 屏幕共享把控制面与媒体面分开：控制面复用已经连通的 TeamSpeak 连接（或用户自建的
 WebSocket 中继）交换 SDP/ICE，媒体面是 WebRTC P2P，画面不进服务器。
 `src/share/` 是一个单例会话（`share`），页面 `components/ScreenSharePage.tsx` 与
-`components/share/*` 只负责展示；切到语音页时会话与 `RTCPeerConnection`/采集都继续
-存在，所以共享不会因为换页而中断，也不碰 `useVoice` 的麦克风与 AudioContext。
+`components/share/*` 只负责展示与交互编排（`StudioHeader` / `StudioCanvas` /
+`StudioNowbar` / `HostConsole` / `ViewerConsole` / `QualityPicker`），样式隔离在
+`src/styles/share.css`；切到语音页时会话与 `RTCPeerConnection`/采集都继续存在，
+所以共享不会因为换页而中断，也不碰 `useVoice` 的麦克风与 AudioContext。
 
 共享者与观看者是两个独立状态机（对齐 Piik 的 HostPage / ViewerPage）：`host.ts`
 管 phase（idle/starting/live/ending/ended/error + paused），`viewer.ts` 管 stage

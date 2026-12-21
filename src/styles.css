@@ -6819,7 +6819,9 @@ textarea::placeholder {
   color: var(--danger);
 }
 
-/* ---------- screen share page (EasyTier + WebRTC) ---------- */
+/* ---------- legacy share-* styles ----------
+   当前「共享放映厅」的样式在 src/styles/share.css（sr-* 命名空间）。
+   这里保留 share-*：隐藏的旧共享能力弹窗、设置页 STUN 输入框仍会用到其中一部分。 */
 
 .body.share-mode {
   grid-template-columns: 78px minmax(0, 1fr);

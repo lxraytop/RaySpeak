@@ -260,6 +260,9 @@ class ShareClient {
   async leaveRoom() {
     await this.stopShare(true)
     await this.stopWatching()
+    // 离开房间后回到干净的待机态：否则刚才那次共享留下的 ended / error 会跟着
+    // 角色切换回来，页面还停在「共享已结束」覆盖层，像是新开的房间没有生效。
+    await this.host.reset()
     await this.link.leave()
     this.room = ''
     this.set({ remote: [], peers: [], link: { ...EMPTY_LINK } })
