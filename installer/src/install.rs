@@ -85,6 +85,8 @@ pub struct Bootstrap {
     pub default_dir: String,
     pub existing_dir: Option<String>,
     pub existing_version: Option<String>,
+    /// 旧版自定义安装器写在 `<安装目录>\data\install.json` 里的服务器地址。
+    pub existing_server: Option<String>,
     pub has_payload: bool,
     pub payload_files: usize,
     pub payload_bytes: u64,
@@ -218,6 +220,20 @@ pub fn installed_dir() -> Option<String> {
 
 pub fn installed_version() -> Option<String> {
     reg_query_value(UNINSTALL_KEY, "DisplayVersion")
+}
+
+/// 升级时沿用旧安装的服务器地址；它只在本机安装目录里，不放在 C 盘用户目录。
+pub fn existing_server() -> Option<String> {
+    let dir = installed_dir()?;
+    let path = PathBuf::from(dir).join("data").join("install.json");
+    let text = std::fs::read_to_string(path).ok()?;
+    let value: serde_json::Value = serde_json::from_str(&text).ok()?;
+    value
+        .get("server")?
+        .as_str()
+        .map(str::trim)
+        .filter(|server| !server.is_empty())
+        .map(ToOwned::to_owned)
 }
 
 // ---------- 进程 ----------

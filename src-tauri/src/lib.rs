@@ -727,6 +727,16 @@ async fn connect_server(
     register_secret(&host_of(&server_addr));
     run_proto(bridge, move |runtime| {
         runtime.block_on(async move {
+            // tsclient 的 connect/wait_connected 对「主机名不存在」不一定立即报错，
+            // 之前会白等满 25 秒才告诉用户「连接超时」。先做一次系统 DNS 预检，
+            // 把无法解析与 UDP 握手超时区分开；错误里不包含服务器地址。
+            let resolvable = tokio::net::lookup_host(&server_addr)
+                .await
+                .map(|mut addrs| addrs.next().is_some())
+                .unwrap_or(false);
+            if !resolvable {
+                return Err("无法解析语音服务器地址，请检查服务器地址或网络 DNS 设置".to_string());
+            }
             let identity = load_identity(&job_app)?;
             let mut client = Client::new(
                 identity,

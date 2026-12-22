@@ -449,6 +449,11 @@ TURN 后，VP8 1280×720 经 TURN/UDP 实际到达发布版并播放，界面显
 **默认安装包现在开箱带公共 TURN，但该节点无 SLA；首次重试前也出现过一次失败，不能把
 它说成所有异地网络都保证可用。**
 **尚未完成两台远端 RaySpeak 桌面双端的完整组合 + 真实 TeamSpeak 登录人工验收。**
+**正式安装包优先用 `npm run installer:build` 的自研美化安装器**（`dist-installer/RaySpeak-Setup-<版本>.exe`），
+`npm run app:build` 的 NSIS 只是中间产物；升级时自研安装器会读取旧 `<安装目录>\data\install.json`
+的 `server` 并预填，避免覆盖用户的私有服务器地址。2026-12-22 真实登录预检发现内置默认域名
+在当前公共 DNS 下 NXDOMAIN，旧 0.5.1 自定义载荷在全新 profile 也超时；`connect_server` 已加
+DNS 预检快速报错。真实登录需要旧 `install.json` 中的 `server` 或当前可用地址，不能再用演示模式冒充验收。
 
 已知限制/可继续做的工作见 [docs/ROADMAP.md](docs/ROADMAP.md)。
 其中重要的有：离线联系人头像不持久化、历史消息头像不会动态补全、

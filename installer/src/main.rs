@@ -47,6 +47,7 @@ fn bootstrap(state: State<'_, Mode>) -> Result<install::Bootstrap, String> {
         default_dir: install::default_install_dir().to_string_lossy().to_string(),
         existing_dir: if uninstall { None } else { install::installed_dir() },
         existing_version: if uninstall { None } else { install::installed_version() },
+        existing_server: if uninstall { None } else { install::existing_server() },
         has_payload,
         payload_files: files,
         payload_bytes: bytes,

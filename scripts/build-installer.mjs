@@ -67,7 +67,12 @@ function buildShell() {
   env.RUSTUP_HOME ??= 'F:/dev/rustup'
   env.CARGO_HOME ??= 'F:/dev/cargo'
   const bins = findWindowsToolchainBins()
-  if (bins.length) env.PATH = [...bins, env.PATH ?? ''].join(';')
+  if (bins.length) {
+    // Windows 的进程环境里键名通常是 `Path`，不是 `PATH`；直接新增 `env.PATH`
+    // 会留下两个大小写不同的键，子进程的 cargo.exe 仍拿不到补齐后的目录。
+    const pathKey = Object.keys(env).find((key) => key.toLowerCase() === 'path') ?? 'PATH'
+    env[pathKey] = [...bins, env[pathKey] ?? ''].join(';')
+  }
   const cargo = process.platform === 'win32' ? 'cargo.exe' : 'cargo'
   console.log('[installer] cargo build --release …')
   const result = spawnSync(cargo, ['build', '--release'], {

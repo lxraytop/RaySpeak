@@ -195,7 +195,7 @@ function renderWelcome() {
   const items = [
     ['主程序', 'RaySpeak.exe（Tauri + Rust 媒体栈）'],
     ['语音引擎', 'Opus 编解码、RNNoise 与 DeepFilter 降噪模型'],
-    ['屏幕共享', 'DXGI 桌面复制采集 + NVENC 硬件编码，原画 60 帧'],
+    ['屏幕共享', 'WebView2 原生采集 + WebRTC 点对点，高清低延迟'],
     ['音频 SDK', '火山 veRTC 运行库与 AI 降噪模型'],
   ]
   let extra = ''
@@ -216,7 +216,7 @@ function renderWelcome() {
       <div class="hero-icon">${ICONS.sparkles}</div>
       <div>
         <h2>把 RaySpeak 装到这台电脑</h2>
-        <p>TeamSpeak 兼容的语音客户端：低延迟语音、频道与私聊、频道文件传输，以及原画 60 帧的屏幕共享。</p>
+        <p>TeamSpeak 兼容的语音客户端：低延迟语音、频道与私聊、频道文件传输，以及高清低延迟的屏幕共享。</p>
       </div>
     </div>
     ${extra}
@@ -723,7 +723,7 @@ async function main() {
   state.boot = boot
   state.steps = boot.mode === 'uninstall' ? UNINSTALL_STEPS : INSTALL_STEPS
   state.options.dir = boot.existingDir || boot.defaultDir
-  state.options.server = boot.defaultServer
+  state.options.server = boot.existingServer || boot.defaultServer
   state.uninstall.dir = boot.uninstallDir || ''
   state.uninstall.killRunning = false
 

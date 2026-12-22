@@ -276,13 +276,14 @@ cd .. && npm run app:build
 ## 9. 自研安装器（单文件，自解压）
 
 除了 NSIS，另有一套自研安装器外壳：现代化向导 UI，配置项安装后真正生效。
+**对外交付优先使用这套单文件美化安装器**，只跑 `npm run app:build` 得到的是 NSIS 包，不带向导服务器配置。
 
 ```bash
 npm run app:build          # 先产出 src-tauri/target/release/rayspeak.exe
 npm run installer:build    # 编译外壳 + 追加 payload，产出单文件安装包
 ```
 
-产物：`dist-installer/RaySpeak-Setup-<版本>.exe`（约 80 MB，单文件、免管理员）。
+产物：`dist-installer/RaySpeak-Setup-<版本>.exe`（约 60 MB，单文件、免管理员）。
 
 ### 9.1 结构
 
@@ -303,6 +304,8 @@ npm run installer:build    # 编译外壳 + 追加 payload，产出单文件安�
 - 安装目录里生成 `Uninstall RaySpeak.exe --uninstall`：移除快捷方式、注册表、安装目录，
   可选保留用户数据（默认保留 `data` 子目录：身份、安装配置、WebView2 设置）。
 - 向导里的应用配置写进 `<安装目录>\data\install.json`（与主程序的数据目录一致，不碰 C 盘）。
+- 升级时会读取旧安装的 `<安装目录>\data\install.json` 里的 `server` 并预填向导的服务器地址，
+  用户不改就沿用原来的私有部署地址，不会在升级时被内置默认地址覆盖。
 - 安装器自己的 WebView2 缓存放 `%TEMP%\rayspeak-setup-webview`，启动时清残留、退出时删除，
   不会在 `%LOCALAPPDATA%` 留 30+ MB 的 `gg.rayspeak.installer` 目录。
 
