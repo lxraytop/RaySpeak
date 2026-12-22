@@ -178,6 +178,64 @@ WebSocket 中继；真实 `getDisplayMedia` 采集整屏（1920×1200@60Hz）。
   在同一个 WebView2 浏览器进程中只生效一次，重载页面也不能复位。因此自动化验证了
   停止共享 → 离开 → 同房间立即重开，但「同一进程内第二次采集」需重启宿主进程后才能
   再测；正常发布版不带该 flag，由系统原生选源器处理，每次开播都应出现选择器。
-- 未验证两台物理机跨公网 NAT、真实 TURN 兜底、超过 1 位观众并发、TeamSpeak 真实登录。
+- 本节两端在同一台机器上，媒体走的是本机直连；公网中继只验证了控制面。跨网络 NAT 与
+  TURN 的后续实测见第九节。未验证两台物理机上的完整 RaySpeak 双端、超过 1 位观众并发、
+  TeamSpeak 真实登录。
 - `npm run app:build` 生成的发布版另做构建 / 打包与演示页冒烟；真实桌面 E2E 跑在 debug
   构建上，两者共享同一套 Rust 与前端源码。
+
+## 九、公网异地实机验收与 TURN 前置条件（2026-12-22）
+
+为回答「异地是否真的能连」，又用 **GitHub Actions 的 `ubuntu-latest` 公网 runner** 做了
+真正的跨网络测试，不再局限于同一台 Windows。测试点在独立临时分支上进行，结束后远端
+分支、工作流与测试凭据均已删除，不进入产品代码或默认配置。
+
+**两端形态（与第八节不同，需分清）**
+
+- **远端主机**：GitHub 托管 runner（Linux、Microsoft Edge/Chrome 159），运行一个独立的
+  Chromium 测试主机。它不是 RaySpeak 桌面程序，但复用同一条公网 WebSocket 中继、同一套
+  内层信令（announce / hello / welcome / offer / answer / ice），用 `canvas.captureStream`
+  产生可验证的 1280×720@30 VP8 画面，经真实 `RTCPeerConnection` 发往公网。
+- **本地观众**：上一节构建的**最终发布版 `rayspeak.exe`**（内嵌 `tauri.localhost` 页面），
+  通过真实的「观看共享 → 输入邀请码 → 进入房间 → 观看」界面接收。不是浏览器模拟，
+  也没有使用 debug 源码注入。
+
+**第一次：默认配置（TURN 为空）→ 异地媒体失败**
+
+- 公网中继连通，云端主机收到本地发布版观众的 `hello`，并完成 `announce → welcome →
+  offer (3305 B) → answer (3045 B) → ICE` 全流程。
+- 云端主机的候选只有 `host` 本地候选与 `srflx` 反射候选；`srflx` 在多个 UDP 映射端口上
+  出现，是对称型 NAT 的特征。双方均未配置 TURN，因此没有 `relay` 候选。
+- `iceConnectionState` 从 `checking` 变为 `disconnected`，`connectionState` 变为 `failed`；
+  约 15 秒后测试主机关闭，本地发布版始终没有收到画面。
+- **结论：默认安装包在本次云端 runner 的对称 NAT 网络下不能建立异地媒体连接。**
+  信令中继可用不等于画面可连通；不能把上一节同一台机器上的 `直连` 结果当成异地可用。
+
+**第二次：两端配置同一台 TURN（仅测试环境）→ 异地媒体连通**
+
+- 在一台公共测试 TURN 服务器上启用 UDP 3478（测试凭据为外部公开的临时凭据，未写入
+  仓库/安装包/默认配置）；本地发布版通过共享配置的 `ice.turn / turnUser / turnPass`
+  指向它，云端 Chromium 测试主机在 `iceServers` 中加入同一台 TURN。
+- 云端主机的候选变为 `host / srflx / relay` 三类；本地观众也产生 relay 候选。
+  `answer` 应用后约 0.44 秒 `iceConnectionState=connected`，随后
+  `connectionState=connected`。
+- 云端 `getStats()` 抽样：编码 **VP8、1280×720**，`framesEncoded=470`、约 20fps（runner
+  软件编码），`bytesSent=3,424,681`、`packetsSent=3,450`、抽样瞬时约 `884 kbps`；
+  `qualityLimitationReason=none`。选中候选对 `state=succeeded, nominated=true`，
+  主机侧 local candidate 为 **relay/UDP**，RTT 约 **319ms**，可用出向估计约 **1.28Mbps**。
+- 本地发布版真实页面：video `readyState=4`、`1280×720`，0.5 秒内 `currentTime` 从
+  `0.202s` 增到 `0.713s`，无卡死；界面显示 **链路：中继、往返延迟 320ms、丢包 0%**，
+  右侧显示云端主机「GitHub 云端主机」及「GitHub Actions 云端测试画面」。画面内容为
+  云端测试图（`RAYSPEAK × GITHUB ACTIONS`、递增帧号、UTC 时间），并非静态占位。
+- **结论：跨公网 NAT 的媒体链路在配置 TURN 后确实可用；云端 → 本机发布版观众接收成功。**
+
+**对产品交付的含义**
+
+- 代码与发布版本身已支持 TURN，问题不在本机观众端接收或信令协议；缺的是**可达的 TURN
+  服务**。默认 STUN-only 只能在 NAT 较宽松（例如双方可直连打洞）时工作，不能承诺所有
+  异地网络。
+- 要让「开箱异地可用」，需要在项目自有公网服务器部署受控 TURN（并配置凭据），或在
+  「连接与高级设置 → STUN/TURN」填写管理员提供的 TURN；本次公共测试 TURN 仅为验证，
+  **没有**写进默认配置，也不应把第三方公共 TURN 当成生产依赖。
+- 这次验证的一端是真实发布版 RaySpeak 观众，另一端是云端 Chromium 测试主机（不是云端
+  Windows RaySpeak 房主）；尚未验证两台远端 RaySpeak 桌面程序同时作为房主/观众的完整组合。

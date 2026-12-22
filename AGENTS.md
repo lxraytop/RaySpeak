@@ -436,7 +436,12 @@ WebView2 getDisplayMedia（WGC 内核）采集、WebRTC P2P（STUN/TURN）、
 **可选系统声音（进程回环，排除 RaySpeak 自身）**。
 2026-12-22 已用同机两个隔离的桌面实例经公网中继完成视频 / 系统声音 / 画质热更新 /
 剪贴板邀请 / 暂停 / 停止 / 离开的实机验收（见 `docs/SCREEN_SHARE.md` 第八节）。
-**尚未完成两台物理机 + 真实 TeamSpeak 登录的人工验收**；跨 NAT 打洞失败时依赖用户自备 TURN。
+同日用 GitHub Actions 公网 runner 作为远端主机、最终发布版 `rayspeak.exe` 作为观众做了
+跨网络实测（第九节）：默认无 TURN 时，信令能通但对称 NAT 下 ICE 失败；两端配置临时
+TURN 后，VP8 1280×720 经 TURN/UDP 实际到达发布版并播放，界面显示「中继、320ms」。
+**默认安装包的 TURN 为空，因此不能宣称在所有异地网络下开箱可用；生产部署必须有受控
+TURN 或由用户配置管理员提供的 TURN。不要把测试用的公共 TURN 凭据写进默认配置。**
+**尚未完成两台远端 RaySpeak 桌面双端的完整组合 + 真实 TeamSpeak 登录人工验收。**
 
 已知限制/可继续做的工作见 [docs/ROADMAP.md](docs/ROADMAP.md)。
 其中重要的有：离线联系人头像不持久化、历史消息头像不会动态补全、
