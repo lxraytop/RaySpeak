@@ -133,14 +133,17 @@ npm run app:build
 
 ## 5. 版本号
 
-改版本时需要同步三处，保持一致：
+改版本时需要同步这些位置，保持一致：
 
 - `package.json` → `version`
+- `package-lock.json` → 根 `version` 与 `packages[""].version`
 - `src-tauri/tauri.conf.json` → `version`
 - `src-tauri/Cargo.toml` → `[package] version`
+- `src-tauri/Cargo.lock` → `name = "rayspeak"` 的 `version`
+- `installer/Cargo.toml`、`installer/tauri.conf.json`、`installer/Cargo.lock` → 安装器版本
+- `src/components/SettingsPage.tsx` → 设置页 `appInfo?.version` 兜底值与 `AGENTS.md` 的当前版本
 
-改完执行一次构建，`Cargo.lock` 会自动更新。安装包文件名由
-`tauri.conf.json` 的 `version` 决定。
+安装包文件名由 `tauri.conf.json` 的 `version` 决定；改完重新执行 `npm run app:build`。
 
 ---
 
@@ -312,4 +315,3 @@ npm run installer:build    # 编译外壳 + 追加 payload，产出单文件安�
 
 > payload 里的 `rayspeak.exe` 必须是最新 release 构建：改了 App 代码后要重新
 > `npm run app:build`（或 `cargo build --release`）再 `npm run installer:build`。
-

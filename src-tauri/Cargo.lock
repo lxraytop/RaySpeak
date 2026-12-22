@@ -3927,7 +3927,7 @@ dependencies = [
 
 [[package]]
 name = "rayspeak"
-version = "0.5.1"
+version = "0.5.3"
 dependencies = [
  "async-trait",
  "audiopus",
