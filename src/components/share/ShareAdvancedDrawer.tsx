@@ -220,7 +220,7 @@ export function ShareAdvancedDrawer({
                   <Gauge size={14} strokeWidth={1.9} />
                   ICE：STUN / TURN
                 </h4>
-                <p>STUN 用来发现公网地址；直连打洞失败时，才需要 TURN 兜底。</p>
+                <p>STUN 用来发现公网地址；直连打洞失败时，由内置公共 TURN 兜底。</p>
               </div>
             </div>
 
@@ -243,7 +243,7 @@ export function ShareAdvancedDrawer({
                 />
               </label>
               <label className="sr-field sr-field-wide">
-                <span>TURN 地址（可选）</span>
+                <span>TURN 地址（留空 = 只打洞）</span>
                 <input
                   key={`turn-${config.ice.turn}`}
                   defaultValue={config.ice.turn}
@@ -289,7 +289,8 @@ export function ShareAdvancedDrawer({
               </label>
             </div>
             <p className="sr-fine-print">
-              TURN 留空时只有 STUN 打洞；跨网络且网络严格受限时，打洞失败会一直停在「连接中」。
+              默认已内置公共 TURN，只会在直连失败时使用；它是第三方公共节点，可用性不受本应用保证。
+              可替换为自建 TURN，清空地址则只打洞。
             </p>
           </section>
 

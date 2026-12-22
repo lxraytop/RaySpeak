@@ -257,6 +257,10 @@ TeamSpeak 服务器
     本地 STUN、信令 mesh、`--share-helper` 提权入口**已经全部删除**，不要再加回来。
     直连靠 STUN，打洞失败用可选的 TURN 兜底（`src/share/config.ts` 的 `ice`），
     判断链路类型用 `encode.ts` 的 `pathOf`（candidate 是 relay 就算中继）。
+    2026-12-22 起**默认内置一个第三方公共 TURN**（`DEFAULT_TURN_URL/USER/PASS`，公开凭据），
+    能直连仍优先直连。共享配置升到 `rayspeak.share.v5`：v4 空 TURN 迁移时自动补内置节点；
+    v5 中清空 TURN 是「用户主动只打洞」，`normalizeConfig` 不可强行填回。公共节点无 SLA，
+    可能失败或限速；设置里可替换为自建 TURN，生产长期方案仍建议受控节点。
 24. **会话状态只有一个所有者**：Rust 只维护「控制面成员 + 采集会话」，谁在共享、
     谁在看、暂停与否全在前端 `host.ts` / `viewer.ts`。不要在 Rust 里再存一份共享
     状态，否则断线重连时两份状态一定对不上（旧的 EasyTier mesh 就是这么坏的）。
@@ -439,8 +443,11 @@ WebView2 getDisplayMedia（WGC 内核）采集、WebRTC P2P（STUN/TURN）、
 同日用 GitHub Actions 公网 runner 作为远端主机、最终发布版 `rayspeak.exe` 作为观众做了
 跨网络实测（第九节）：默认无 TURN 时，信令能通但对称 NAT 下 ICE 失败；两端配置临时
 TURN 后，VP8 1280×720 经 TURN/UDP 实际到达发布版并播放，界面显示「中继、320ms」。
-**默认安装包的 TURN 为空，因此不能宣称在所有异地网络下开箱可用；生产部署必须有受控
-TURN 或由用户配置管理员提供的 TURN。不要把测试用的公共 TURN 凭据写进默认配置。**
+随后按用户要求把该公共 TURN 内置为默认值，并用全新 profile 的新发布版重跑云端主机 →
+本机发布版：一次 ICE 失败后不修改配置重试成功，VP8 1280×720 约 29fps、实测直连
+174ms/0% 丢包，host/srflx/relay 候选均生成；TURN 实际转发路径由前次同节点测试证明。
+**默认安装包现在开箱带公共 TURN，但该节点无 SLA；首次重试前也出现过一次失败，不能把
+它说成所有异地网络都保证可用。**
 **尚未完成两台远端 RaySpeak 桌面双端的完整组合 + 真实 TeamSpeak 登录人工验收。**
 
 已知限制/可继续做的工作见 [docs/ROADMAP.md](docs/ROADMAP.md)。

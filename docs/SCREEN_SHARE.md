@@ -23,7 +23,7 @@
   WebSocket 服务端（默认端口 7980）、连公网中继，或连自建中继；当前默认配置走
   公网中继。交换的只有 SDP/ICE 字符串，服务端**不解析**。
 - **媒体面**：`src/share/host.ts` / `viewer.ts` 的 `RTCPeerConnection`，H.264 硬编优先，
-  直连靠 STUN，打洞失败用可选的 TURN 兜底。画面不经过信令服务端。
+  直连靠 STUN，打洞失败默认由内置公共 TURN 兜底（可换自建节点或清空）。画面不经过信令服务端。
 - **共享信令不依赖 TeamSpeak**：房间与媒体走独立 WebSocket + WebRTC；只有「往频道
   发公告」需要连接。桌面壳仍保留「先连接再进入」的登录门。
 
@@ -52,9 +52,9 @@
 - 房间号：6 位短码，随机生成（`randomRoom()`），也可在设置里固定。
 - 地址：房主局域网 IPv4 + `signalPort`（默认 7980），由 Rust 的 `lan_ip()` 给出。
 - 邀请码 `RS3.`：`{ url, room, pin, hostName }` 的 base64url，**不含**服务器地址与密钥。
-- 跨网络：把「信令方式」切到自建中继（见 `docs/SHARE_RELAY.md`），邀请码里的地址
-  换成中继地址，其余流程完全一样。**注意中继只解决信令**，媒体还要配 TURN 兜底，
-  完整部署步骤见 `docs/SHARE_REMOTE.md`。
+- 跨网络：默认信令走内置公网中继；也可切成自建中继（见 `docs/SHARE_RELAY.md`）。
+  **注意中继只解决信令**，媒体另外默认内置一个公共 TURN 兜底；完整部署与替换步骤见
+  `docs/SHARE_REMOTE.md`。
 
 ## 五、界面与操作流程（共享放映厅 2.0）
 
@@ -184,11 +184,11 @@ WebSocket 中继；真实 `getDisplayMedia` 采集整屏（1920×1200@60Hz）。
 - `npm run app:build` 生成的发布版另做构建 / 打包与演示页冒烟；真实桌面 E2E 跑在 debug
   构建上，两者共享同一套 Rust 与前端源码。
 
-## 九、公网异地实机验收与 TURN 前置条件（2026-12-22）
+## 九、公网异地实机验收与内置公共 TURN（2026-12-22）
 
 为回答「异地是否真的能连」，又用 **GitHub Actions 的 `ubuntu-latest` 公网 runner** 做了
 真正的跨网络测试，不再局限于同一台 Windows。测试点在独立临时分支上进行，结束后远端
-分支、工作流与测试凭据均已删除，不进入产品代码或默认配置。
+分支与工作流均已删除；测出可用的公共 TURN 后来经产品决定改为内置默认，见本节末尾。
 
 **两端形态（与第八节不同，需分清）**
 
@@ -200,7 +200,7 @@ WebSocket 中继；真实 `getDisplayMedia` 采集整屏（1920×1200@60Hz）。
   通过真实的「观看共享 → 输入邀请码 → 进入房间 → 观看」界面接收。不是浏览器模拟，
   也没有使用 debug 源码注入。
 
-**第一次：默认配置（TURN 为空）→ 异地媒体失败**
+**第一次：旧默认配置（TURN 为空）→ 异地媒体失败**
 
 - 公网中继连通，云端主机收到本地发布版观众的 `hello`，并完成 `announce → welcome →
   offer (3305 B) → answer (3045 B) → ICE` 全流程。
@@ -229,13 +229,39 @@ WebSocket 中继；真实 `getDisplayMedia` 采集整屏（1920×1200@60Hz）。
   云端测试图（`RAYSPEAK × GITHUB ACTIONS`、递增帧号、UTC 时间），并非静态占位。
 - **结论：跨公网 NAT 的媒体链路在配置 TURN 后确实可用；云端 → 本机发布版观众接收成功。**
 
+**第三次：内置公共 TURN 成为默认值 → 用全新 profile 的最终发布版重测**
+
+- 配置改动：`config.ts` 升到 `rayspeak.share.v5`，`DEFAULT_TURN_URL / DEFAULT_TURN_USER /
+  DEFAULT_TURN_PASS` 指向上述实测可用的公共 TURN（公开凭据）；旧 v4 / v3 配置迁移时若
+  TURN 为空则补入默认值，v5 中用户主动清空则保持只打洞。上述三项由 5 项浏览器断言覆盖。
+- 2026-12-22 15:43 重新执行 `npm run app:build`；把新 `rayspeak.exe` 放到**全新空目录**
+  启动（没有预先写入任何分享配置），通过真实界面加入 GitHub Actions 云端主机的新房间
+  `RMTBUILTIN8`。云端 Chromium 主机脚本同样只使用内置公共 TURN 默认值，没有额外注入。
+- 打开本地发布版的连接设置，UI 实际显示 TURN 地址 `turn:146.190.244.213:3478?transport=udp`、
+  用户名 `quickblox`（不显示密码）；说明新包确实带上了默认节点。
+- **公共节点有波动**：首次用全新发布版默认配置尝试时，ICE 仍从 `checking` 走到 `failed`
+  （云端已产生 relay 候选，但 15 秒内没完成选中）；不修改任何配置、重新启动一轮云端主机
+  与观众流程后成功。因此内置节点是「有兜底」，不是可用性 SLA。
+- 重试成功时的证据：
+  - 云端主机候选 **host / srflx / relay** 三类；本地发布版观众也实际产生
+    **host / srflx / relay** 候选（viewer relay 在连接建立后到达）。
+  - 这次选中的是 **srflx ↔ srflx 直连**（主机侧 localCandidate=public srflx、remoteCandidate=
+    public srflx，`state=succeeded, nominated=true`），RTT 约 **176ms**；说明有可用直连时
+    不会强行绕 TURN，但内置 TURN 的 relay 候选已经就绪。TURN 真正参与转发的路径由第二次
+    测试（同一公共节点、localCandidate=relay/UDP）证明。
+  - 云端 `getStats()`：**VP8 1280×720**，`framesEncoded=548`、约 **29fps**，
+    `bytesSent=2,809,337`、`packetsSent=3,145`、抽样瞬时约 **1254kbps**，
+    `qualityLimitationReason=none`。
+  - 本地发布版真实页面：video `readyState=4`、`1280×720`，0.5 秒内 `currentTime` 从
+    `0.318s` 增到 `0.831s`；界面显示 **链路：直连、延迟 174ms、丢包 0%**，画面为云端
+    `RAYSPEAK × GITHUB ACTIONS` 测试图。页面无 JS 异常。
+
 **对产品交付的含义**
 
-- 代码与发布版本身已支持 TURN，问题不在本机观众端接收或信令协议；缺的是**可达的 TURN
-  服务**。默认 STUN-only 只能在 NAT 较宽松（例如双方可直连打洞）时工作，不能承诺所有
-  异地网络。
-- 要让「开箱异地可用」，需要在项目自有公网服务器部署受控 TURN（并配置凭据），或在
-  「连接与高级设置 → STUN/TURN」填写管理员提供的 TURN；本次公共测试 TURN 仅为验证，
-  **没有**写进默认配置，也不应把第三方公共 TURN 当成生产依赖。
-- 这次验证的一端是真实发布版 RaySpeak 观众，另一端是云端 Chromium 测试主机（不是云端
+- 内置公共 TURN 后，新版默认安装包无需用户填 TURN 就会收集 STUN 与 TURN 候选：能直连时
+  仍直连（第三次），直连失败时可由 TURN 转发（第二次，同一节点）。
+- 该节点是第三方公共服务，可能限速、拒绝、临时不可用；不能承诺 SLA，上述重试前的一次
+  失败就是实际例子。若用于正式生产，建议换成自建 coturn：在「连接与高级设置 → ICE」
+  或设置页填写自己的 TURN 即可；清空则只打洞。
+- 这次验证的一端是最终发布版 RaySpeak 观众，另一端是云端 Chromium 测试主机（不是云端
   Windows RaySpeak 房主）；尚未验证两台远端 RaySpeak 桌面程序同时作为房主/观众的完整组合。

@@ -288,7 +288,7 @@ ScreenSharePage ──► share/index.ts ──► protocol.ts ──► src-tau
 - **控制面**：默认把 JSON 信令切片塞进 TeamSpeak 文本消息（私有消息单播、
   频道消息广播），由 `lib.rs` 的文本事件处理器拦截并转发给前端；命中 `RSSIG1|`
   的消息不会进入聊天记录。也可以换成浏览器 WebSocket 自建中继（`server/share-relay/`）。
-- **媒体面**：共享者对每个观众一条 `RTCPeerConnection`，STUN 直连、可选 TURN 兜底；
+- **媒体面**：共享者对每个观众一条 `RTCPeerConnection`，STUN 直连；打洞失败由默认内置的公共 TURN 兜底，可换自建节点或清空禁用；
   没有 TUN、没有提权 helper、没有虚拟网卡。
 - **房间** = `sha256(server + channel_id)` 的前 6 字节，只在 Rust 计算；
   成员表来自 TeamSpeak 目录快照（只算 `client_type=0` 的同频道连接）。

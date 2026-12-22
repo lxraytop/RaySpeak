@@ -3,14 +3,14 @@
 // 与 Piik 的对应关系：
 // - `provider=relay` ↔ 自建 Piik Server（这里用 `server/share-relay` 或任意实现）；
 // - `provider=local` ↔ Piik App 自带房间服务（房主一开就监听端口，观众用邀请码连）；
-// - `ice` ↔ Piik 的 STUN 配置（自建站点还可以给出 TURN 作为兜底）；
+// - `ice` ↔ Piik 的 STUN 配置；默认同时内置一个公共 TURN 兜底；
 // - `maxViewers` ↔ Piik 房间的观众上限（默认 20）。
 //
 // **默认是 `relay`**：屏幕共享的主要场景是异地，本机信令的邀请码里是内网地址，
 // 外地朋友根本路由不到。中继只转发 SDP/ICE 几 KB 的字符串，看不到也解不开画面，
-// 媒体面始终是 WebRTC 点对点 + STUN 打洞。
+// 媒体面仍是 WebRTC 点对点：优先 STUN 打洞，严格 NAT 下用内置 TURN 转发。
 //
-// 配置独立存 localStorage（`rayspeak.share.v4`）：共享层是单例，设置页与共享页
+// 配置独立存 localStorage（`rayspeak.share.v5`）：共享层是单例，设置页与共享页
 // 都订阅同一份配置，避免「设置页改了但共享页还在用旧值」。
 
 import { normalizeQuality } from './quality'
@@ -21,7 +21,7 @@ export type Degradation = 'balanced' | 'resolution' | 'framerate'
 export interface IceConfig {
   /** 多个 STUN 地址，按顺序尝试 */
   stun: string[]
-  /** 可选的 TURN（自建时用），空串表示不启用 */
+  /** TURN 地址；默认是内置公共节点，清空表示只打洞、不启用 TURN */
   turn: string
   turnUser: string
   turnPass: string
@@ -45,9 +45,11 @@ export interface ShareConfig {
   ice: IceConfig
 }
 
-const KEY = 'rayspeak.share.v4'
-/** 上一版存储键：默认还是「本机信令」，迁移时要把提供方换成公网中继。 */
-const LEGACY_KEY = 'rayspeak.share.v3'
+const KEY = 'rayspeak.share.v5'
+/** v4 默认 TURN 为空；迁到 v5 时自动补上内置公共节点，之后用户清空仍保持不启用。 */
+const LEGACY_V4_KEY = 'rayspeak.share.v4'
+/** v3 默认还是「本机信令」，迁移时要把提供方换成公网中继并补上默认 TURN。 */
+const LEGACY_V3_KEY = 'rayspeak.share.v3'
 
 const STUN_PRESETS = ['stun:stun.cloudflare.com:3478', 'stun:stun.l.google.com:19302']
 
@@ -59,6 +61,17 @@ const STUN_PRESETS = ['stun:stun.cloudflare.com:3478', 'stun:stun.l.google.com:1
  * 「本机信令」降级成显式选项——它只适合双方在同一局域网的情况。
  */
 export const DEFAULT_RELAY_URL = 'ws://150.109.229.235:8787/ws'
+
+/**
+ * 内置的公共 TURN 兜底（UDP 3478）。
+ *
+ * 仅在直连打洞失败时使用，流量仍由 DTLS-SRTP 端到端加密。它是第三方公共节点，
+ * 可用性不受本项目保证；用户可在设置里替换为自建 TURN，或清空地址退化为只打洞。
+ * 地址与凭据来自该公共节点的公开配置。
+ */
+export const DEFAULT_TURN_URL = 'turn:146.190.244.213:3478?transport=udp'
+export const DEFAULT_TURN_USER = 'quickblox'
+export const DEFAULT_TURN_PASS = 'baccb97ba2d92d71e26eb9886da5f1e0'
 
 export const DEFAULT_CONFIG: ShareConfig = {
   provider: 'relay',
@@ -72,7 +85,12 @@ export const DEFAULT_CONFIG: ShareConfig = {
   // 默认「保分辨率」：共享的是桌面文字，掉分辨率比掉帧更伤——一糊就完全读不了。
   // 这条同时决定 `contentHint='text'`，Chromium 会优先保住细节。
   degradation: 'resolution',
-  ice: { stun: [...STUN_PRESETS], turn: '', turnUser: '', turnPass: '' },
+  ice: {
+    stun: [...STUN_PRESETS],
+    turn: DEFAULT_TURN_URL,
+    turnUser: DEFAULT_TURN_USER,
+    turnPass: DEFAULT_TURN_PASS,
+  },
 }
 
 const STUN_PATTERN = /^stuns?:[^\s/]{3,120}$/i
@@ -139,24 +157,56 @@ function normalizeConfig(raw: unknown): ShareConfig {
   }
 }
 
+/**
+ * v4 / v3 旧配置迁移。
+ *
+ * 旧版本默认没有 TURN。这里只对旧存储键补默认 TURN；新键 v5 中用户主动清空 turn
+ * 不会被再次填回，所以「清空 = 只打洞」仍是有效的手动开关。
+ */
+function migrateLegacy(
+  parsed: Partial<ShareConfig> & { ice?: Partial<IceConfig> },
+  fromV3: boolean,
+): ShareConfig {
+  const hasCustomTurn =
+    typeof parsed.ice?.turn === 'string' && isTurnUrl(parsed.ice.turn)
+  const ice: Partial<IceConfig> = hasCustomTurn
+    ? { ...parsed.ice }
+    : {
+        ...parsed.ice,
+        turn: DEFAULT_TURN_URL,
+        turnUser: DEFAULT_TURN_USER,
+        turnPass: DEFAULT_TURN_PASS,
+      }
+  const base = fromV3
+    ? {
+        ...parsed,
+        provider: 'relay' as const,
+        relayUrl: parsed.relayUrl?.trim() || DEFAULT_RELAY_URL,
+      }
+    : parsed
+  return normalizeConfig({ ...base, ice })
+}
+
 function read(): ShareConfig {
   // 首次运行没有存储值时，必须用 DEFAULT_CONFIG 归一化：直接 normalize(null)
   // 会把 provider 之类的默认值丢掉（曾经因此「默认提供方」永远回落到旧值）。
   try {
     const raw = localStorage.getItem(KEY)
     if (raw) return normalizeConfig(JSON.parse(raw))
+    const v4 = localStorage.getItem(LEGACY_V4_KEY)
+    if (v4) {
+      const migrated = migrateLegacy(JSON.parse(v4), false)
+      localStorage.setItem(KEY, JSON.stringify(migrated))
+      localStorage.removeItem(LEGACY_V4_KEY)
+      return migrated
+    }
     // v3 的默认是「本机信令」：老用户升上来以后邀请码里仍然是内网地址，
     // 异地一律连不上。这里把 v3 一律迁到中继（用户之后仍可手动切回本机）。
-    const legacy = localStorage.getItem(LEGACY_KEY)
-    if (legacy) {
-      const parsed = JSON.parse(legacy) as Partial<ShareConfig>
-      const migrated = normalizeConfig({
-        ...parsed,
-        provider: 'relay',
-        relayUrl: parsed.relayUrl?.trim() || DEFAULT_RELAY_URL,
-      })
+    const v3 = localStorage.getItem(LEGACY_V3_KEY)
+    if (v3) {
+      const migrated = migrateLegacy(JSON.parse(v3), true)
       localStorage.setItem(KEY, JSON.stringify(migrated))
-      localStorage.removeItem(LEGACY_KEY)
+      localStorage.removeItem(LEGACY_V3_KEY)
       return migrated
     }
     return normalizeConfig(DEFAULT_CONFIG)

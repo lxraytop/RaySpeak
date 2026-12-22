@@ -2272,7 +2272,7 @@ export function SettingsPage({
                 </SettingRow>
                 <SettingRow
                   title="TURN 服务器"
-                  desc="可选：直连（打洞）失败时转发画面。自建 Piik 站点通常自带"
+                  desc="默认已内置公共 TURN，直连失败时转发画面；可换成自建节点，清空则只打洞"
                 >
                   <input
                     className="text-input"
@@ -2289,7 +2289,7 @@ export function SettingsPage({
                 </SettingRow>
                 {isTurnUrl(shareCfg.ice.turn) && (
                   <>
-                    <SettingRow title="TURN 用户名" desc="由你的 TURN 服务提供">
+                    <SettingRow title="TURN 用户名" desc="公共节点或自建 TURN 的用户名，随配置保存在本机">
                       <input
                         className="text-input"
                         key={`turn-user-${shareCfg.ice.turnUser}`}
@@ -2301,7 +2301,7 @@ export function SettingsPage({
                         }
                       />
                     </SettingRow>
-                    <SettingRow title="TURN 密码" desc="只保存在本机，不会发给对端">
+                    <SettingRow title="TURN 密码" desc="只保存在本机，不会发给对端；内置公共节点的凭据是公开的">
                       <input
                         className="text-input"
                         type="password"
