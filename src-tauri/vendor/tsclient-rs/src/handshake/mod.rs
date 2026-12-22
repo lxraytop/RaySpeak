@@ -156,7 +156,9 @@ fn build_client_init_command(inner: &ClientInner) -> String {
         "clientinit",
         &[
             ("client_nickname", &inner.nickname),
-            ("client_version", "3.?.? [Build: 5680278000]"),
+            // 必须使用真实发布过的客户端版本与对应签名；原来的
+            // `3.?.?` 占位串会被升级后的语音服务器当成无效客户端，握手卡死。
+            ("client_version", "3.6.2 [Build: 1695203293]"),
             ("client_platform", "Windows"),
             ("client_input_hardware", "1"),
             ("client_output_hardware", "1"),
@@ -166,7 +168,7 @@ fn build_client_init_command(inner: &ClientInner) -> String {
             ("client_meta_data", ""),
             (
                 "client_version_sign",
-                "DX5NIYLvfJEUjuIbCidnoeozxIDRRkpq3I9vVMBmE9L2qnekOoBzSenkzsg2lC9CMv8K5hkEzhr2TYUYSwUXCg==",
+                "4BdaZpdgUSMCuIs8qcloJPNxNlJ4o7QKnxMCRO60mSOTtJZyKjOrGLAmeAEtLIJjcjmdSpycMbQOIV92K2vXAw==",
             ),
             (
                 "client_key_offset",

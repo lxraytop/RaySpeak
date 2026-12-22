@@ -451,9 +451,15 @@ TURN 后，VP8 1280×720 经 TURN/UDP 实际到达发布版并播放，界面显
 **尚未完成两台远端 RaySpeak 桌面双端的完整组合 + 真实 TeamSpeak 登录人工验收。**
 **正式安装包优先用 `npm run installer:build` 的自研美化安装器**（`dist-installer/RaySpeak-Setup-<版本>.exe`），
 `npm run app:build` 的 NSIS 只是中间产物；升级时自研安装器会读取旧 `<安装目录>\data\install.json`
-的 `server` 并预填，避免覆盖用户的私有服务器地址。2026-12-22 真实登录预检发现内置默认域名
-在当前公共 DNS 下 NXDOMAIN，旧 0.5.1 自定义载荷在全新 profile 也超时；`connect_server` 已加
-DNS 预检快速报错。真实登录需要旧 `install.json` 中的 `server` 或当前可用地址，不能再用演示模式冒充验收。
+的 `server` 并预填，避免覆盖用户的私有服务器地址。2026-12-22 真实登录排查结论：内置默认域名
+没有 A 记录，但有 `_ts3._udp` SRV 记录指向实际语音节点和非默认端口（vendor 的 `discovery.rs`
+本来就负责 SRV 解析）。曾误加只查 A/AAAA 的 `tokio::net::lookup_host` 预检导致「无法解析」，
+**该预检已删除，不要再加回**；同时 vendor resolver 已改为优先读系统 DNS 设置，读取失败才退回 Google。
+真实服务器目前要求服务器密码，空密码会被拒（`invalid server password`, 1028）；真实登录验收必须
+输入正确密码，不能再用演示模式冒充。2026-12-22 傍晚已用用户提供的密码在最终发布版真实登录成功
+（约 0.6 秒进入服务器频道列表，延迟约 32ms）；测试后确认密码不在 localStorage、sessionStorage
+或页面文本中。vendor `handshake/mod.rs` 的 `client_version` / `client_version_sign` 必须是真实
+签名值（现使用 `3.6.2 [Build: 1695203293]` 及对应签名），不能再写 `3.?.?` 占位串。
 
 已知限制/可继续做的工作见 [docs/ROADMAP.md](docs/ROADMAP.md)。
 其中重要的有：离线联系人头像不持久化、历史消息头像不会动态补全、

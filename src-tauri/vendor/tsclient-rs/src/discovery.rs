@@ -99,13 +99,17 @@ pub struct Resolver {
 
 impl Resolver {
     fn new_dns_resolver() -> TokioResolver {
-        // hickory 0.26 changed ResolverConfig::default() to an empty config;
-        // keep the Google nameservers that 0.24 used by default.
+        // 先用系统默认 DNS（hickory 0.26 的 ResolverConfig::default() 是空配置，
+        // 不能直接用）。这样 VPN、校园网、本地 hosts 和系统 DNS 设置都能生效；
+        // 只有读取系统配置失败时才退回Google DNS，避免原来写死 8.8.8.8 在部分
+        // 网络下解析不到 SRV 记录。
+        let (config, options) = hickory_resolver::system_conf::read_system_conf()
+            .unwrap_or_else(|_| (ResolverConfig::udp_and_tcp(&GOOGLE), ResolverOpts::default()));
         TokioResolver::builder_with_config(
-            ResolverConfig::udp_and_tcp(&GOOGLE),
+            config,
             TokioRuntimeProvider::default(),
         )
-        .with_options(ResolverOpts::default())
+        .with_options(options)
         .build()
         .expect("default DNS resolver configuration must be valid")
     }
