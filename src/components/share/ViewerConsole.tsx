@@ -413,6 +413,9 @@ function scenarioSubline(
   viewer: ViewerState,
   session: ShareSessionInfo | null,
 ): string {
+  if (viewer.localPaused && (viewer.stage === 'playing' || viewer.stage === 'paused')) {
+    return '你暂停了本机画面，共享者还在继续。'
+  }
   switch (viewer.stage) {
     case 'joining':
       return viewer.retries > 0
@@ -421,9 +424,7 @@ function scenarioSubline(
     case 'waiting':
       return '自动播放被拦住了，点击画面里的「播放画面」即可。'
     case 'paused':
-      return viewer.localPaused
-        ? '你暂停了本机画面，共享者还在继续。'
-        : '共享者暂时暂停了画面，恢复后会立刻继续。'
+      return '共享者暂时暂停了画面，恢复后会立刻继续。'
     case 'playing':
       return session
         ? `${session.sourceName || session.name} · ${session.quality.frameRate} fps${

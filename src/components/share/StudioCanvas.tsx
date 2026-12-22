@@ -201,6 +201,7 @@ function StageOverlay({
 export function StudioCanvas({
   host,
   viewer,
+  viewerHasAudio,
   mode,
   inRoom,
   remoteCount,
@@ -229,6 +230,8 @@ export function StudioCanvas({
 }: {
   host: HostState
   viewer: ViewerState
+  /** 当前观看的会话是否带声音；没有音轨时禁用自己的静音按钮，避免空操作。 */
+  viewerHasAudio: boolean
   mode: ShareMode
   inRoom: boolean
   remoteCount: number
@@ -285,6 +288,8 @@ export function StudioCanvas({
   }, [viewer.stream, viewing, onPlayBlocked])
 
   const viewerTitle = viewer.hostName || '好友'
+  const viewerLocallyPaused =
+    viewer.localPaused && (viewer.stage === 'playing' || viewer.stage === 'paused')
   const viewerHudLabel =
     viewer.stage === 'joining'
       ? viewer.retries > 0
@@ -292,10 +297,10 @@ export function StudioCanvas({
         : '正在接入'
       : viewer.stage === 'waiting'
         ? '等待播放'
-        : viewer.stage === 'paused'
-          ? viewer.localPaused
-            ? '本机已暂停'
-            : '共享者已暂停'
+        : viewerLocallyPaused
+          ? '本机已暂停'
+          : viewer.stage === 'paused'
+            ? '共享者已暂停'
           : viewer.stage === 'ended'
             ? '共享已结束'
             : viewer.stage === 'error'
@@ -512,7 +517,7 @@ export function StudioCanvas({
           <div className="sr-hud-left">
             <span
               className={`sr-live-pill${
-                viewer.stage === 'paused' || viewer.stage === 'ended'
+                viewerLocallyPaused || viewer.stage === 'paused' || viewer.stage === 'ended'
                   ? ' is-paused'
                   : viewer.stage === 'joining' || viewer.stage === 'waiting'
                     ? ' is-starting'
@@ -623,7 +628,8 @@ export function StudioCanvas({
           }
         />
       )}
-      {viewing && viewer.stage === 'paused' && (
+      {viewing &&
+        (viewer.stage === 'paused' || (viewer.stage === 'playing' && viewer.localPaused)) && (
         <StageOverlay
           tone="warn"
           soft
@@ -736,8 +742,15 @@ export function StudioCanvas({
             type="button"
             className="sr-dock-btn"
             aria-pressed={viewer.audioMuted}
+            disabled={!viewerHasAudio}
             onClick={onToggleAudio}
-            title={viewer.audioMuted ? '取消静音' : '只静音共享声音，不影响别人'}
+            title={
+              viewerHasAudio
+                ? viewer.audioMuted
+                  ? '取消静音'
+                  : '只静音共享声音，不影响别人'
+                : '这路共享没有声音'
+            }
           >
             {viewer.audioMuted ? (
               <VolumeX size={14} strokeWidth={1.9} />

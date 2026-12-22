@@ -15,7 +15,14 @@
 
 import { iceServers, shareConfig } from './config'
 import { onCaptureEnded, readTrackSettings, startNativeCapture, type NativeCapture } from './capture'
-import { applySendParams, createPeer, preferCodecs, sampleOutbound, type Degradation } from './encode'
+import {
+  applySendParams,
+  createPeer,
+  preferCodecs,
+  sampleOutbound,
+  type AppliedSendParams,
+  type Degradation,
+} from './encode'
 import { classifyShareFailure } from './failure'
 import { normalizeQuality, resolveSendFps } from './quality'
 import type { SignalMessage } from './signals'
@@ -504,10 +511,7 @@ export class HostShare {
       if (this.audioTrack) {
         await applySendParams(audio.sender, config.quality, this.degradation, this.audioTrack)
       }
-      this.deps.log(
-        `发送参数：${applied.ok ? '已生效' : '设置失败'} ${Math.round(applied.maxBitrate / 1_000_000)}Mbps · ${Math.round(applied.maxFramerate)}fps · 缩放 ${applied.scale.toFixed(2)} · ${applied.degradation}`,
-      )
-      if (!applied.ok && applied.error) this.deps.log(`发送参数被浏览器拒绝：${applied.error}`)
+      this.logSendParams(applied)
 
       const sdp = pc.localDescription?.sdp || offer.sdp || ''
       this.deps.send(from, { t: 'offer', s: session.sid, sdp })
@@ -737,7 +741,19 @@ export class HostShare {
     if (!capture) return
     for (const pc of this.peers.values()) {
       const sender = pc.getSenders().find((item) => item.track?.kind === 'video')
-      if (sender) await this.applyParams(sender, quality, capture.track)
+      if (sender) {
+        const applied = await this.applyParams(sender, quality, capture.track)
+        this.logSendParams(applied, '共享中画质')
+      }
+    }
+  }
+
+  private logSendParams(applied: AppliedSendParams, prefix = '发送参数') {
+    this.deps.log(
+      `${prefix}：${applied.ok ? '已生效' : '设置失败'} ${Math.round(applied.maxBitrate / 1_000_000)}Mbps · ${Math.round(applied.maxFramerate)}fps · 缩放 ${applied.scale.toFixed(2)} · ${applied.degradation}`,
+    )
+    if (!applied.ok && applied.error) {
+      this.deps.log(`${prefix}被浏览器拒绝：${applied.error}`)
     }
   }
 

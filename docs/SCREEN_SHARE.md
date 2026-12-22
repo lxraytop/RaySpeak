@@ -8,7 +8,7 @@
 ```
 房主 RaySpeak                          观众 RaySpeak
 ┌───────────────────────────┐          ┌───────────────────────────┐
-│ WGC 采集 → JPEG → 轨道     │          │ 收到 offer → 回 answer     │
+│ getDisplayMedia → 轨道     │          │ 收到 offer → 回 answer     │
 │      │                    │          │      │                    │
 │      ▼                    │          │      ▼                    │
 │ RTCPeerConnection ────────┼── P2P ───┼── RTCPeerConnection        │
@@ -19,12 +19,13 @@
 └───────────────────────────┘          └───────────────────────────┘
 ```
 
-- **控制面**：`src-tauri/src/share/signal.rs` 在房主本机起一个 WebSocket 服务端，
-  房间号来自邀请码。交换的只有 SDP/ICE 字符串，服务端**不解析**。
+- **控制面**：`src-tauri/src/share/signal.rs` 支持三种部署：房主本机起一个
+  WebSocket 服务端（默认端口 7980）、连公网中继，或连自建中继；当前默认配置走
+  公网中继。交换的只有 SDP/ICE 字符串，服务端**不解析**。
 - **媒体面**：`src/share/host.ts` / `viewer.ts` 的 `RTCPeerConnection`，H.264 硬编优先，
   直连靠 STUN，打洞失败用可选的 TURN 兜底。画面不经过信令服务端。
-- **不依赖 TeamSpeak**：房间是本机的，未登录服务器也能共享；只有「往频道发公告」
-  需要连接。
+- **共享信令不依赖 TeamSpeak**：房间与媒体走独立 WebSocket + WebRTC；只有「往频道
+  发公告」需要连接。桌面壳仍保留「先连接再进入」的登录门。
 
 ## 二、为什么不用 TeamSpeak 聊天通道
 
@@ -82,9 +83,30 @@
 - **失败帮助**：保留稳定错误代码与排障清单，仅在需要用户动手时弹出，不把原始异常
   或地址直接抛到界面上。
 
-状态与能力边界没有变化：会话仍由 `src/share/index.ts` 与 `host.ts` / `viewer.ts` 持有，
-页面只做交互编排；`getDisplayMedia` 仍在开始共享的点击手势内触发。信令与媒体代码
-本次未改动。诊断面板仍懒加载，离开页面且没有共享 / 观看时仍释放控制面。
+状态归属没有变化：会话仍由 `src/share/index.ts` 与 `host.ts` / `viewer.ts` 持有，
+页面只做交互编排；`getDisplayMedia` 仍在开始共享的点击手势内触发。诊断面板仍懒加载，
+离开页面且没有共享 / 观看时仍释放控制面。
+
+首轮重构后的实机验收又修了几处原有代码的问题（详见第八节）：
+
+- `RTCRtpSender.scaleResolutionDownBy` 原来误传了 `scaleFor()` 的输出比例（如 0.6），
+  而 Chromium 要求缩小倍数（>= 1）。这会让整组 `setParameters()` 被拒绝，界面选中的
+  分辨率和码率实际上没有下发。现在由 `quality.ts` 的 `downscaleFor()` 取倒数，
+  `readSendParams()` 再换算回比例用于日志；开始共享与共享中改画质都打日志。
+- 本地暂停只把 `viewer.localPaused` 置位并不改 `stage`，舞台覆盖层与状态徽标原来只看
+  `stage === 'paused'`，导致本机暂停后没有提示。现在以 `localPaused` 优先驱动覆盖层、
+  信息带与控制台副标题；宿主暂停仍由 `stage === 'paused'` 表达。
+- 无声音共享时信息带错误写「声音 开启」，静音按钮也可点。现在按会话的
+  `hasAudio` / 实际音轨显示「无共享声音」并禁用本机静音按钮。
+- 远端信令任务在 `stop_inner()` 取走 outbound 后不一定会马上退出；空闲的 WebSocket
+  会继续被中继当成在房内，马上重开同一房间会报 `server/host-exists`。现在
+  `run_remote()` 的 outbound 分支收到 `None` 后立即回 Close 并退出，同时补了
+  收到不匹配代次时关闭连接的处理。
+- `.app` 使用 `overflow: hidden` 时仍可被焦点/scrollIntoView 程序化滚动；
+  背景装饰使 `scrollWidth` 多出 180px，展开画质折叠区后整页可能横向错位。
+  改为 `overflow: clip`（不是滚动容器）后截屏与交互都保持稳定。
+- `scripts/tauri-run.mjs` 在 Windows 上混用 `PATH` / `Path` 导致 cargo 拿到旧 PATH；
+  现在改写已有的大小写不敏感键。
 
 ## 六、故障排查
 
@@ -112,3 +134,50 @@
 - `src/share/index.ts` — 控制器（房间、会话列表、信令分发）
 - `src/share/host.ts` / `viewer.ts` — 两侧状态机
 - `server/share-relay/server.mjs` — 自建中继参考实现（同协议）
+
+## 八、双实例实机验收（2026-12-22）
+
+**环境**：同一台 Windows 桌面，两个隔离 profile 的真实 Tauri 2 / WebView2 159 应用实例
+（`rayspeak.exe` + `volc/` 资源，debug 构建加载 Vite 源码，便于远程调试驱动）；经公网
+WebSocket 中继；真实 `getDisplayMedia` 采集整屏（1920×1200@60Hz）。
+
+**驱动方式与边界**：观众侧用真实按钮完成「从剪贴板粘贴邀请码 → 进入房间 → 观看」，
+并用界面按钮完成暂停、继续、静音、停止观看、停止共享与离开。共享端页面运行在演示
+模式，`canStart` 会禁用开播按钮，所以自动化在页面内临时加了一个测试按钮，用可信点击
+调用同一个 `share.startShare()`；其余状态、控制台、预览、剪贴板、播放器都是真实应用。
+没有绕过登录门，也没有对真实 TeamSpeak 服务器或两台物理机做验收。
+
+**通过项（WebRTC 媒体）**
+
+- 720p30 / 4Mbps 档：发送参数回读 `maxBitrate=4,000,000`、`maxFramerate=30`、
+  `scaleResolutionDownBy=1.667`，日志「已生效 4Mbps · 30fps · 缩放 0.60」；编码器
+  H.264 / D3D12 硬编，实测输出 **1152×720、28–31 fps、0 次降分辨率**，观众
+  `readyState=4`、video 1152×720、`currentTime` 持续增长；路径直连、RTT 1–2ms、丢包 0%。
+- 共享中从 UI 选「高清」：`maxBitrate=26,873,856`、`maxFramerate=54`、
+  `scaleResolutionDownBy=1.111`，日志「共享中画质：已生效 27Mbps · 54fps · 缩放 0.90 ·
+  maintain-resolution」；两端实时变成 **1728×1080**，0 次降分辨率，无参数拒绝。
+- 宿主暂停 → 观众「共享者暂停了画面」；继续 → 恢复播放。观众本地暂停只暂停本机轨，
+  覆盖层显示「你暂停了本机观看」，宿主仍 live；继续后恢复。11/11 控制项通过。
+- 停止观看后观众回大厅、宿主观众数清零；停止共享后宿主留在房间并显示「本次共享已结束」、
+  观众列表清空；双方离开后回到干净待机。用相同房间号立即再次开房成功，验证了中继清理。
+- 真实剪贴板往返：宿主点「复制邀请码」后系统剪贴板为完整 `RS3.` 码；观众在聊天文本
+  前缀下点「从剪贴板粘贴邀请码」成功解析并进入房间。
+
+**通过项（系统声音）**
+
+- 共享打开「共享系统声音」：宿主 WASAPI 进程回环启动，`audioError=null`、`hasAudio=true`；
+  观众收到 live `remote audio` 轨，信息带「含声音 / 声音 开启 / 静音按钮可用」。
+- 用外部进程播放 2.4s 的 −20dBFS 双音测试 WAV，观众端音频 RTP：样点
+  +185,280、包 +192、字节 +125,642、`totalAudioEnergy` 从 28.92 增到 32.78，播放器退出码 0。
+- 观众点静音：本机音频轨 `enabled=false`、按钮回读 `aria-pressed=true`、信息带
+  「本机已静音」；再次点击恢复，`enabled=true`、信息带「声音 开启」。5/5 音频项通过。
+
+**未覆盖 / 已知自动化边界**
+
+- 采集自动选源使用 `--auto-select-desktop-capture-source="Entire screen"`；该测试 flag
+  在同一个 WebView2 浏览器进程中只生效一次，重载页面也不能复位。因此自动化验证了
+  停止共享 → 离开 → 同房间立即重开，但「同一进程内第二次采集」需重启宿主进程后才能
+  再测；正常发布版不带该 flag，由系统原生选源器处理，每次开播都应出现选择器。
+- 未验证两台物理机跨公网 NAT、真实 TURN 兜底、超过 1 位观众并发、TeamSpeak 真实登录。
+- `npm run app:build` 生成的发布版另做构建 / 打包与演示页冒烟；真实桌面 E2E 跑在 debug
+  构建上，两者共享同一套 Rust 与前端源码。

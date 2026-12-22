@@ -693,14 +693,30 @@ async fn run_remote(
 
     loop {
         tokio::select! {
-            Some(text) = inbound.recv() => {
-                if gen.load(Ordering::SeqCst) != my_gen {
-                    return Ok(());
+            maybe_text = inbound.recv() => {
+                match maybe_text {
+                    Some(text) => {
+                        if gen.load(Ordering::SeqCst) != my_gen {
+                            let _ = writer.send(Message::Close(None)).await;
+                            return Ok(());
+                        }
+                        if writer.send(Message::Text(text.into())).await.is_err() {
+                            return Ok(());
+                        }
+                    }
+                    None => {
+                        // outbound 被取走或清空：stop_inner / 新一次启动。必须立刻
+                        // 返回并关闭 WebSocket，不能等 reader 收到下一帧——中继在
+                        // 对端空闲时不会发东西，旧任务会一直占着房间，再次用同一个
+                        // 房间号就会得到 server/host-exists。
+                        let _ = writer.send(Message::Close(None)).await;
+                        return Ok(());
+                    }
                 }
-                let _ = writer.send(Message::Text(text.into())).await;
             }
             message = reader.next() => {
                 if gen.load(Ordering::SeqCst) != my_gen {
+                    let _ = writer.send(Message::Close(None)).await;
                     return Ok(());
                 }
                 let Some(Ok(message)) = message else { return Ok(()) };

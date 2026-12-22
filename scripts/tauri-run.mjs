@@ -90,8 +90,14 @@ function findWindowsToolchainBins() {
 }
 
 const toolchainBins = findWindowsToolchainBins()
+// Windows 环境块里 PATH 通常以 `Path` 的写法出现。Node 的 process.env 在
+// Windows 上按原始大小写枚举键；直接新增一个 `env.PATH` 会留下两个仅大小写
+// 不同的键，子进程（cargo）看到的 PATH 可能仍是未补齐工具链的旧值。
+// 统一改写已有的那个键，避免 Tauri CLI 报 `program not found`。
+const pathKey =
+  Object.keys(env).find((key) => key.toLowerCase() === 'path') ?? 'PATH'
 if (toolchainBins.length) {
-  env.PATH = [...toolchainBins, env.PATH ?? ''].join(';')
+  env[pathKey] = [...toolchainBins, env[pathKey] ?? ''].join(';')
 } else {
   console.warn('[rayspeak] MSVC/Windows SDK bin not found; audio shim may fail to build')
 }

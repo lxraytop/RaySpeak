@@ -399,6 +399,11 @@ TeamSpeak 服务器
     现在 `applySendParams()` 返回 `{ ok, maxBitrate, maxFramerate, error }`，
     调用方必须把 `ok` 打进日志；`host.ts` 里顺序是
     `addTransceiver → createOffer → setLocalDescription → applySendParams`。
+    **`scaleResolutionDownBy` 是缩小倍数，必须 >= 1**；`scaleFor()` 返回的是输出/源
+    比例（<= 1）。两者互为倒数，由 `quality.ts` 的 `downscaleFor()` 统一换算。把 0.6
+    之类的比例直接写进去会被 Chromium 拒绝整组参数，连码率和帧率上限一起失效。
+    `reapplyBitrate()`（共享中改画质）也必须把回读结果打进日志，不能只在发 offer 时记。
+    2026-12-22 双实例实机验收见 `docs/SCREEN_SHARE.md` 第八节。
     排查画质问题先看诊断面板里有没有「发送参数：已生效 N Mbps」这一行。
 
 37. **发送帧率要贴合采集的实际交付帧率，不要写死**：`maxFramerate` 写高了，
@@ -425,11 +430,13 @@ TeamSpeak 服务器
 已实测：空密码登录、频道顺序、消息收发（频道/私聊）、左右气泡、ray 深链（含 OS 唤起）、
 头像下载与上传/删除、服务器卡片、组图标、右键菜单、exe 图标。
 
-屏幕共享已实现：独立页面、TeamSpeak 服务端信令（私聊单播 + 频道广播、分片重组）、
-可选自建中继（零依赖 Node 参考实现 + 自测脚本）、原生 WGC 采集、WebRTC P2P（STUN/TURN）、
+屏幕共享已实现：独立页面、本机信令服务端与公网 / 自建 WebSocket 中继、原生
+WebView2 getDisplayMedia（WGC 内核）采集、WebRTC P2P（STUN/TURN）、
 同频道自动发现、观众准入上限与房间 PIN、画质档位与热更新、全屏观看、
 **可选系统声音（进程回环，排除 RaySpeak 自身）**。
-**尚未完成双机 + 真实服务器的人工验收**；跨 NAT 打洞失败时依赖用户自备 TURN。
+2026-12-22 已用同机两个隔离的桌面实例经公网中继完成视频 / 系统声音 / 画质热更新 /
+剪贴板邀请 / 暂停 / 停止 / 离开的实机验收（见 `docs/SCREEN_SHARE.md` 第八节）。
+**尚未完成两台物理机 + 真实 TeamSpeak 登录的人工验收**；跨 NAT 打洞失败时依赖用户自备 TURN。
 
 已知限制/可继续做的工作见 [docs/ROADMAP.md](docs/ROADMAP.md)。
 其中重要的有：离线联系人头像不持久化、历史消息头像不会动态补全、

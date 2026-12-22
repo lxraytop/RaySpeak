@@ -137,6 +137,7 @@ export function StudioNowbar({
         ? '正在连接'
         : '等待画面'
     const muted = viewer.audioMuted
+    const hasAudio = session?.hasAudio === true
     return (
       <div className="sr-nowbar is-viewer">
         <div className="sr-now-lead">
@@ -161,7 +162,13 @@ export function StudioNowbar({
           <span className="sr-metric">
             <small>声音</small>
             <b>
-              {muted ? (
+              {!session ? (
+                '—'
+              ) : !hasAudio ? (
+                <>
+                  <VolumeX size={12} /> 无共享声音
+                </>
+              ) : muted ? (
                 <>
                   <VolumeX size={12} /> 本机已静音
                 </>

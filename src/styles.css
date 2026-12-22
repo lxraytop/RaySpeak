@@ -170,6 +170,8 @@ textarea::placeholder {
   display: flex;
   flex-direction: column;
   overflow: hidden;
+  /* clip 不是滚动容器：背景装饰可以超界，但焦点 / scrollIntoView 不能把它横向滚走 */
+  overflow: clip;
   border-radius: 14px;
   background: var(--app-bg);
   background-size: cover;

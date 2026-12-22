@@ -13,7 +13,7 @@ import type {
   TransportPath,
   TransportStats,
 } from './types'
-import { resolveSendFps, scaleFor, screenBitrate } from './quality'
+import { downscaleFor, resolveSendFps, screenBitrate } from './quality'
 
 export type Degradation = 'balanced' | 'resolution' | 'framerate'
 
@@ -123,11 +123,14 @@ export interface AppliedSendParams {
 export function readSendParams(sender: RTCRtpSender): Omit<AppliedSendParams, 'ok'> {
   const params = sender.getParameters()
   const encoding = params.encodings?.[0]
+  const downscale = encoding?.scaleResolutionDownBy ?? 1
   return {
     maxBitrate: encoding?.maxBitrate ?? 0,
     maxFramerate: encoding?.maxFramerate ?? 0,
     degradation: params.degradationPreference ?? 'default',
-    scale: encoding?.scaleResolutionDownBy ?? 1,
+    // `scaleResolutionDownBy` 是「缩小倍数」（如 1.67×），不是输出比例。
+    // 对 UI / 日志仍沿用 `scaleFor` 的比例语义：1 = 不缩放，0.6 = 缩到 60%。
+    scale: downscale > 0 ? 1 / downscale : 1,
   }
 }
 
@@ -163,7 +166,15 @@ export async function applySendParams(
     // 反过来写低了又会白白丢帧，所以用实测值自适应（见 resolveSendFps）。
     params.encodings[0].maxFramerate = resolveSendFps(quality, measuredFps)
     // 分辨率档位在发送端缩放：原画档是 1（不缩放），1080p 档对 1920×1200 是 0.9。
-    params.encodings[0].scaleResolutionDownBy = scaleFor(quality.resolution, sourceWidth, sourceHeight)
+    //
+    // 注意 WebRTC 的 `scaleResolutionDownBy` 要求 **>= 1**，它的语义是「缩小多少倍」。
+    // `scaleFor` 返回的是输出/源比例（<= 1），必须取倒数再下发。直接把 0.6 写进去会被
+    // Chromium 拒绝整组参数：maxBitrate、maxFramerate 和分辨率策略一起失效，只剩 SDP 默认值。
+    params.encodings[0].scaleResolutionDownBy = downscaleFor(
+      quality.resolution,
+      sourceWidth,
+      sourceHeight,
+    )
     params.degradationPreference =
       degradation === 'resolution'
         ? 'maintain-resolution'

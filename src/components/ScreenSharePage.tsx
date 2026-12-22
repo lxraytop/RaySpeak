@@ -425,6 +425,7 @@ export function ScreenSharePage({
           <StudioCanvas
             host={host}
             viewer={viewer}
+            viewerHasAudio={viewerSession?.hasAudio ?? false}
             mode={activeMode}
             inRoom={inRoom}
             remoteCount={state.remote.length}

@@ -91,6 +91,17 @@ export function scaleFor(resolution: number, width: number, height: number): num
   return scale >= 1 ? 1 : Math.max(0.1, scale)
 }
 
+/**
+ * 发送端 `scaleResolutionDownBy` 的合法值（**缩小倍数，必须 >= 1**）。
+ *
+ * `scaleFor` 返回输出/源比例（如 0.6）；WebRTC 的字段语义正好相反：1 = 原尺寸，
+ * 1.67 = 缩到约 60%。直接把比例填进去会被 Chromium 以「must be >= 1.0」拒绝整组参数。
+ */
+export function downscaleFor(resolution: number, width: number, height: number): number {
+  const scale = scaleFor(resolution, width, height)
+  return scale >= 1 ? 1 : 1 / Math.max(0.1, scale)
+}
+
 /** 编码器实际会处理的像素数（缩放后）。 */
 export function encodedPixels(quality: ShareQuality, width: number, height: number): number {
   if (width <= 0 || height <= 0) {
